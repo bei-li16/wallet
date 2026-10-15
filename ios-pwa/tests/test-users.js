@@ -80,6 +80,125 @@ async function save(ui, amount, note) {
 }
 async function choose(h, id) { await h.ui.switchProfile(h.users.find((p) => p.id === id)); }
 function input(h) { h.ui.importInput.value = { value: '', click() {} }; h.ui.beginImport(); }
+function changeLedgerPeriod(h, type) {
+  h.ui.ledgerPeriod.value = type;
+  h.watchers.find(w => w.source === h.ui.ledgerPeriod).callback(type);
+}
+
+test('overview and history share inclusive week/month/year/custom dates with search and category intersections', async () => {
+  const h = harness(), u = h.ui; await u.boot(); u.now.value = '2026-10-15';
+  u.state.value.expenses = [
+    ['old', '2025-12-31', '交通', '过路费', 100],
+    ['sep', '2026-09-30', '交通', '过路费', 200],
+    ['start', '2026-10-01', 'AI', '订阅', 300],
+    ['sunday', '2026-10-11', '交通', '停车', 400],
+    ['monday', '2026-10-12', '交通', '过路费', 500],
+    ['end', '2026-10-15', '交通', '过路费', 600],
+    ['future', '2026-10-31', 'AI', '订阅', 700],
+    ['nov', '2026-11-01', '交通', '过路费', 800],
+  ].map(([id, date, category, subcategory, amountCents]) => C.normalizeRecord({id, date, category, subcategory, amountCents, note: id}));
+  const before = C.clone(u.state.value);
+  assert.equal(u.ledgerPeriod.value, 'all'); assert.equal(u.ledgerRows.value.length, 8);
+  changeLedgerPeriod(h, 'month'); assert.equal(u.ledgerKey.value, '2026-10');
+  assert.equal(u.ledgerRows.value.length, 5); assert.equal(u.ledgerTotal.value, 2500);
+  assert.deepEqual(Array.from(u.recentGroups.value.flatMap(g => g.items), e => e.id), ['future','end','monday','sunday','start']);
+  assert.equal(u.historyTotal.value, 2500);
+  changeLedgerPeriod(h, 'week'); assert.equal(u.ledgerRows.value.length, 2); assert.equal(u.ledgerTotal.value, 1100);
+  changeLedgerPeriod(h, 'year'); assert.equal(u.ledgerRows.value.length, 7); assert.equal(u.ledgerTotal.value, 3500);
+  changeLedgerPeriod(h, 'range'); u.ledgerStart.value = '2026-10-01'; u.ledgerEnd.value = '2026-10-15';
+  assert.equal(u.ledgerRows.value.length, 4); assert.equal(u.ledgerTotal.value, 1800);
+  u.filter.value = '交通'; u.filterSub.value = '过路费';
+  assert.equal(u.history.value.length, 2); assert.equal(u.historyTotal.value, 1100);
+  u.search.value = 'end'; assert.equal(u.history.value.length, 1); assert.equal(u.historyTotal.value, 600);
+  assert.equal(u.ledgerTotal.value, 1800, 'overview date totals do not inherit history search/category filters');
+  u.ledgerStart.value = u.ledgerEnd.value; assert.equal(u.ledgerRows.value.length, 1);
+  u.ledgerStart.value = '2026-10-16'; assert.match(u.ledgerError.value, /不能晚于/); assert.equal(u.history.value.length, 0);
+  u.ledgerStart.value = ''; assert.match(u.ledgerError.value, /有效/); assert.equal(u.ledgerTotal.value, 0);
+  u.ledgerStart.value = '2026-02-30'; assert.match(u.ledgerError.value, /有效/);
+  u.ledgerStart.value = '1899-12-31'; assert.match(u.ledgerError.value, /有效/);
+  assert.deepEqual(u.state.value, before, 'date filtering never mutates the ledger');
+});
+
+test('ledger calendar arrows cover empty periods, ISO year rollover and clear stale batch selection', async () => {
+  const h = harness(), u = h.ui; await u.boot(); u.now.value = '2026-10-15';
+  changeLedgerPeriod(h, 'month'); u.stepLedger(-1);
+  assert.equal(u.ledgerKey.value, '2026-09'); assert.ok(u.ledgerOptions.value.includes('2026-09')); assert.equal(u.history.value.length, 0);
+  u.selected.value = ['old']; u.historyLimit.value = 120;
+  h.watchers.find(w => Array.isArray(w.source) && w.source.includes(u.ledgerKey)).callback();
+  assert.equal(u.selected.value.length, 0); assert.equal(u.historyLimit.value, 60);
+  changeLedgerPeriod(h, 'week'); u.ledgerKey.value = '2020-W53'; u.stepLedger(1); assert.equal(u.ledgerKey.value, '2021-W01');
+  changeLedgerPeriod(h, 'year'); u.ledgerKey.value = '1900'; assert.equal(u.ledgerPrevious.value, null); u.stepLedger(-1); assert.equal(u.ledgerKey.value, '1900');
+  u.ledgerKey.value = '2199'; assert.equal(u.ledgerNext.value, null);
+  changeLedgerPeriod(h, 'all'); assert.equal(u.ledgerNext.value, null);
+  changeLedgerPeriod(h, 'month');
+  for (const watcher of h.watchers.filter(w => w.source === u.now)) watcher.callback('2026-11-01', '2026-10-31');
+  assert.equal(u.ledgerKey.value, '2026-11');
+  u.stepLedger(-1);
+  for (const watcher of h.watchers.filter(w => w.source === u.now)) watcher.callback('2026-12-01', '2026-11-30');
+  assert.equal(u.ledgerKey.value, '2026-10', 'historical selections stay fixed across rollover');
+});
+
+test('expanded report subcategories page only current-period entries and edits return to the same report', async () => {
+  const h = harness(), u = h.ui;
+  const ledger = C.initialState();
+  ledger.expenses = [
+    ...Array.from({length:65}, (_,i) => C.normalizeRecord({id:'toll-'+i, date:'2026-09-'+String(1+i%30).padStart(2,'0'), amountCents:100+i, category:'交通', subcategory:'过路费', note:'road '+i, createdAt:i+1})),
+    C.normalizeRecord({id:'other-sub', date:'2026-09-15', amountCents:200, category:'交通', subcategory:'停车'}),
+    C.normalizeRecord({id:'other-month', date:'2026-10-01', amountCents:900, category:'交通', subcategory:'过路费'}),
+    C.normalizeRecord({id:'same-name', date:'2026-09-15', amountCents:700, category:'其他', subcategory:'过路费'}),
+    C.normalizeRecord({id:'uncategorized', date:'2026-09-15', amountCents:300, category:'交通'}),
+  ];
+  h.states.set('user1', ledger); await u.boot();
+  u.setTab('report'); u.period.value = 'month'; u.periodKey.value = '2026-09';
+  u.toggleReportGroup('交通'); assert.equal(u.reportCategory.value, '交通');
+  u.toggleReportGroup('过路费'); assert.equal(u.reportDetailRows.value.length, 65);
+  assert.equal(u.reportDetailGroups.value.flatMap(g => g.items).length, 30);
+  u.reportDetailLimit.value += 30; assert.equal(u.reportDetailGroups.value.flatMap(g => g.items).length, 60);
+  u.reportDetailLimit.value += 30; assert.equal(u.reportDetailGroups.value.flatMap(g => g.items).length, 65);
+  assert.ok(u.reportDetailRows.value.every(e => e.date.startsWith('2026-09') && e.category === '交通'));
+  const entry = u.reportDetailRows.value[0], initialTotal = u.reportTotal.value;
+  await u.editExpense(entry); assert.equal(u.tab.value, 'add'); assert.equal(u.editing.value.id, entry.id);
+  assert.equal(u.form.value.date, entry.date); assert.equal(u.form.value.note, entry.note);
+  u.form.value.amount = '50.01'; await u.saveExpense();
+  assert.equal(u.tab.value, 'report'); assert.equal(u.periodKey.value, '2026-09'); assert.equal(u.reportExpanded.value, '过路费');
+  assert.equal(u.reportTotal.value, initialTotal - entry.amountCents + 5001);
+  assert.equal(u.reportDetailRows.value.find(e => e.id === entry.id).amountCents, 5001);
+  await u.editExpense(u.reportDetailRows.value[0]);
+  const cancelling = u.cancelEdit(); u.answer(true); await cancelling; assert.equal(u.tab.value, 'report');
+  u.toggleReportGroup('过路费'); assert.equal(u.reportExpanded.value, ''); assert.equal(u.reportDetailRows.value.length, 0);
+  u.toggleReportGroup('未分类'); assert.deepEqual(Array.from(u.reportDetailRows.value, e => e.id), ['uncategorized']);
+  for (const type of ['week','year','all']) {
+    u.period.value = type; u.periodKey.value = C.keyFor(type, '2026-09-15');
+    u.toggleReportGroup('过路费');
+    if (!u.reportExpanded.value) u.toggleReportGroup('过路费');
+    const expected = C.within(ledger.expenses, C.range(type, u.periodKey.value)).filter(e => e.category === '交通' && e.subcategory === '过路费').length;
+    assert.equal(u.reportDetailRows.value.length, expected);
+    u.reportExpanded.value = '';
+  }
+  u.reportExpanded.value = '过路费';
+  h.watchers.find(w => Array.isArray(w.source) && w.source.includes(u.reportCategory) && w.source.includes(u.period)).callback();
+  assert.equal(u.reportExpanded.value, ''); assert.equal(u.reportDetailLimit.value, 30);
+});
+
+test('ledger/report filters reset per user, date filtering does not limit exports and history edits reopen the list', async () => {
+  const h = harness(), u = h.ui; await u.boot();
+  await save(u, '10', 'current');
+  const current = u.state.value.expenses[0];
+  changeLedgerPeriod(h, 'range'); u.ledgerStart.value = '1900-01-01'; u.ledgerEnd.value = '1900-01-02';
+  assert.equal(u.history.value.length, 0);
+  u.beginCSVExport(); u.exportCSV();
+  const exported = C.parseCSV(await h.blobs.get(h.downloads[0].href).text()); assert.equal(exported.records.length, 1);
+  u.exportBackup(); const backup = C.readBackup(await h.blobs.get(h.downloads[1].href).text()); assert.equal(backup.expenses.length, 1);
+  changeLedgerPeriod(h, 'all'); u.sheet.value = 'history';
+  await u.editExpense(current); u.form.value.note = 'edited from history'; await u.saveExpense();
+  assert.equal(u.tab.value, 'home'); assert.equal(u.sheet.value, 'history'); assert.equal(u.history.value[0].note, 'edited from history');
+  u.reportExpanded.value = '停车'; u.reportDetailLimit.value = 60; changeLedgerPeriod(h, 'range');
+  await choose(h, 'user2'); assert.equal(u.ledgerPeriod.value, 'all'); assert.equal(u.history.value.length, 0);
+  assert.equal(u.reportExpanded.value, ''); assert.equal(u.reportDetailLimit.value, 30);
+  await u.editExpense(current); assert.equal(u.editing.value, null, 'a row from the previous user cannot be opened');
+  assert.match(u.toast.value.message, /不存在/);
+  await choose(h, 'user1'); assert.equal(u.history.value.length, 1); assert.equal(u.history.value[0].note, 'edited from history');
+});
 
 test('CRUD, budget, subcategories, and same IDs stay with their active user', async () => {
   const h = harness(), u = h.ui; await u.boot();

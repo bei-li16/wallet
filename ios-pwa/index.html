@@ -155,10 +155,19 @@
                 </div>
               </button>
               <div class="section-title">
-                <h2>最近账目</h2>
+                <h2>{{ ledgerPeriod === 'all' ? '最近账目' : '期间账目' }}</h2>
                 <button class="text-button" @click="sheet = 'history'">
                   全部账目 <w-icon name="arrow"></w-icon>
                 </button>
+              </div>
+              <wallet-time-filter
+                v-model:period="ledgerPeriod" v-model:period-key="ledgerKey"
+                v-model:start="ledgerStart" v-model:end="ledgerEnd"
+                :options="ledgerOptions" :previous="ledgerPrevious" :next="ledgerNext"
+                :error="ledgerError" @step="stepLedger"
+              ></wallet-time-filter>
+              <div v-if="sorted.length && !ledgerError" class="ledger-count">
+                <span>{{ ledgerRows.length }} 笔账目</span><strong>¥{{ C.money(ledgerTotal) }}</strong>
               </div>
               <div v-if="!sorted.length" class="empty card">
                 <div class="empty-art">
@@ -170,6 +179,9 @@
                 <button class="primary" @click="setTab('add')">
                   <w-icon name="plus"></w-icon>记下第一笔
                 </button>
+              </div>
+              <div v-else-if="!ledgerRows.length && !ledgerError" class="empty-inline card">
+                这个时间段没有消费记录，可切换周期或调整日期范围
               </div>
               <div
                 v-for="group in recentGroups"
@@ -204,6 +216,9 @@
                   </button>
                 </div>
               </div>
+              <p v-if="ledgerRows.length > 6" class="small-note ledger-more-note">
+                显示最近 6 笔，点“全部账目”查看该时间段的全部 {{ ledgerRows.length }} 笔
+              </p>
               <p class="privacy-foot">
                 <w-icon name="shield"></w-icon>账目留在你的设备，日常由你掌握
               </p>
@@ -534,12 +549,13 @@
                 <span class="small-note">{{ reportGroups.length }} 个分类</span>
               </div>
               <div class="card breakdown-list">
+                <div v-for="(g, i) in reportGroups" :key="g.name" class="breakdown-item" :style="{ '--detail-color': g.color }">
                 <button
-                  v-for="(g, i) in reportGroups"
-                  :key="g.name"
-                  @click="drill(g.name)"
-                  :disabled="!!reportCategory"
+                  @click="toggleReportGroup(g.name)"
+                  :aria-expanded="reportCategory ? reportExpanded === g.name : undefined"
+                  :aria-controls="reportCategory ? 'report-detail-' + i : undefined"
                   class="breakdown-row"
+                  :class="{ expanded: reportCategory && reportExpanded === g.name }"
                 >
                   <span
                     v-if="!reportCategory"
@@ -573,7 +589,31 @@
                     </div>
                   </div>
                   <w-icon v-if="!reportCategory" class="row-chevron" name="arrow"></w-icon>
+                  <w-icon v-else class="row-chevron detail-chevron" :class="{ open: reportExpanded === g.name }" name="down"></w-icon>
                 </button>
+                <div v-if="reportCategory && reportExpanded === g.name" :id="'report-detail-' + i"
+                  class="report-records" role="region" :aria-label="g.name + '消费清单'">
+                  <div class="report-records-heading">
+                    <div class="report-records-title"><strong>消费记录</strong><span>{{ reportDetailRows.length }} 笔</span></div>
+                    <p class="report-records-caption">{{ period === 'all' ? '全部时间' : C.periodLabel(period, periodKey) }} · 点记录修改</p>
+                  </div>
+                  <div class="report-records-scroll" tabindex="0" :aria-label="g.name + '消费记录列表，可上下滚动'">
+                  <div v-for="group in reportDetailGroups" :key="group.date" class="record-group">
+                    <div class="day-heading"><span>{{ dateLabel(group.date) }}</span><span>¥{{ C.money(group.total) }}</span></div>
+                    <div class="record-list">
+                      <button v-for="e in group.items" :key="e.id" class="record" :disabled="busy" @click="editExpense(e)"
+                        :aria-label="'编辑' + e.date + '的' + (e.subcategory || e.category) + '，' + C.money(e.amountCents) + '元'">
+                        <span class="record-copy"><strong>{{ e.note || e.subcategory || e.category }}</strong></span>
+                        <span class="record-amount">−{{ C.money(e.amountCents) }}</span><w-icon class="record-chevron" name="arrow"></w-icon>
+                      </button>
+                    </div>
+                  </div>
+                  <p v-if="!reportDetailRows.length" class="empty-inline">这个子分类暂时没有记录</p>
+                  <button v-if="reportDetailLimit < reportDetailRows.length" type="button" class="secondary full-width"
+                    @click="reportDetailLimit += 30">显示更多（还有 {{ reportDetailRows.length - reportDetailLimit }} 笔）</button>
+                  </div>
+                </div>
+                </div>
                 <p v-if="!reportGroups.length" class="empty-inline">
                   暂无分类数据
                 </p>
@@ -849,7 +889,7 @@
                     (cacheReady
                       ? "离线资源已就绪 · 无网络也可以使用"
                       : "正在准备离线资源…")
-                  }}<br />Wallet 1.8.0 · 数据仅保存在当前设备
+                  }}<br />Wallet 1.9.1 · 数据仅保存在当前设备
                 </p>
               </template>
               <template v-if="sheet === 'export'">
@@ -1017,7 +1057,13 @@
                 </div></template
               >
               <template v-if="sheet === 'history'"
-                ><label class="search-field"
+                ><wallet-time-filter
+                  v-model:period="ledgerPeriod" v-model:period-key="ledgerKey"
+                  v-model:start="ledgerStart" v-model:end="ledgerEnd"
+                  :options="ledgerOptions" :previous="ledgerPrevious" :next="ledgerNext"
+                  :error="ledgerError" @step="stepLedger"
+                ></wallet-time-filter>
+                <label class="search-field"
                   ><w-icon name="search"></w-icon
                   ><input
                     v-model="search"
@@ -1069,7 +1115,7 @@
                     删除 {{ selected.length }} 笔
                   </button>
                 </div>
-                <div v-if="!history.length" class="empty-inline">
+                <div v-if="!history.length && !ledgerError" class="empty-inline">
                   没有符合条件的账目
                 </div>
                 <div

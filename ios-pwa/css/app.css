@@ -1121,6 +1121,72 @@ strong {
   gap: 8px;
   margin-bottom: 12px;
 }
+.ledger-time-filter {
+  margin-bottom: 16px;
+}
+.ledger-time-filter .segmented button {
+  min-height: 40px;
+}
+.ledger-time-filter .period-navigation {
+  justify-content: center;
+}
+.ledger-time-filter .step-button,
+.ledger-time-filter .select-wrap {
+  min-height: 44px;
+}
+.ledger-date-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+.ledger-date-range label {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.ledger-date-range input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px;
+  border: 1px solid var(--separator);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 16px;
+}
+.ledger-date-range input:focus {
+  border-color: var(--accent);
+}
+.ledger-date-range input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.ledger-scope,
+.ledger-range-error {
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+.ledger-count {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.ledger-count strong {
+  color: var(--text);
+  font-family: var(--font-num);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.ledger-more-note {
+  margin-top: 12px;
+}
 .period-navigation {
   display: flex;
   align-items: center;
@@ -1470,13 +1536,101 @@ strong {
 .breakdown-row:active:not(:disabled) {
   background: var(--surface-2);
 }
-.breakdown-row + .breakdown-row::before {
+.breakdown-row + .breakdown-row::before,
+.breakdown-item + .breakdown-item > .breakdown-row::before {
   content: "";
   position: absolute;
   top: 0;
   right: 0;
   left: 64px;
   border-top: 0.5px solid var(--separator);
+}
+.breakdown-row.expanded {
+  background: var(--accent-soft);
+}
+.detail-chevron {
+  transition: transform 0.2s;
+}
+.detail-chevron.open {
+  transform: rotate(180deg);
+}
+.report-records {
+  margin: 0 12px 14px 34px;
+  padding: 0 10px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--detail-color) 55%, var(--surface));
+  border-radius: 0 0 14px 0;
+  background: color-mix(in srgb, var(--detail-color) 5%, var(--surface-2));
+}
+.report-records-heading {
+  padding: 12px 2px 9px;
+  border-bottom: 1px solid var(--separator);
+}
+.report-records-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.report-records-title strong {
+  font-weight: 600;
+}
+.report-records-caption {
+  margin: 3px 0 0;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.report-records-scroll {
+  max-height: min(340px, 45svh);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--text-3) var(--surface-2);
+  padding-bottom: 2px;
+}
+.report-records .day-heading {
+  margin: 10px 2px 6px;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.report-records .record-list {
+  border-radius: 9px;
+  background: var(--surface);
+}
+.report-records .record {
+  min-height: 48px;
+  padding: 10px;
+  gap: 6px;
+}
+.report-records .record + .record::before {
+  left: 10px;
+  right: 10px;
+}
+.report-records .record-copy strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 400;
+}
+.report-records .record-amount {
+  font-size: 14px;
+  font-weight: 500;
+}
+.report-records .record-chevron {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  margin-left: 0;
+}
+.report-records .secondary {
+  margin-top: 12px;
 }
 .breakdown-row .category-symbol {
   width: 36px;

@@ -15,6 +15,15 @@ try {
   context.window = {}; context.WalletCore = {};
   vm.runInContext(fs.readFileSync(path.join(root, 'js/charts.js'), 'utf8'), context);
   context.Vue.compile(context.window.WalletChart.template);
-  console.log('PASS app and chart Vue templates compile');
+  context.WalletChart = context.window.WalletChart; context.WalletIcon = {};
+  let timeFilterCompiled = false;
+  context.Vue.createApp = () => ({ component(name, component) {
+    if (name === 'wallet-time-filter') {
+      context.Vue.compile(component.template); timeFilterCompiled = true;
+    }
+  }, mount() {} });
+  vm.runInContext(fs.readFileSync(path.join(root, 'js/app.js'), 'utf8'), context);
+  if (!timeFilterCompiled) throw new Error('Time filter component was not compiled');
+  console.log('PASS app, chart and time filter Vue templates compile');
 }
 catch (e) { console.error('FAIL Vue template: ' + e.message); process.exitCode = 1; }

@@ -2,6 +2,43 @@
   "use strict";
   const C = WalletCore,
     { ref, computed, watch, nextTick, onMounted } = Vue;
+  const TimeFilter = {
+    props: ["period", "periodKey", "start", "end", "options", "previous", "next", "error"],
+    emits: ["update:period", "update:periodKey", "update:start", "update:end", "step"],
+    setup: () => ({ C, choices: [
+      { id: "week", label: "周" }, { id: "month", label: "月" },
+      { id: "year", label: "年" }, { id: "all", label: "全部" },
+      { id: "range", label: "范围" },
+    ] }),
+    template: `
+      <div class="ledger-time-filter">
+        <div class="segmented" role="group" aria-label="消费记录时间筛选">
+          <button v-for="p in choices" :key="p.id" type="button"
+            :class="{ active: period === p.id }" :aria-pressed="period === p.id"
+            @click="$emit('update:period', p.id)">{{ p.label }}</button>
+        </div>
+        <div v-if="['week', 'month', 'year'].includes(period)" class="period-navigation">
+          <button type="button" class="step-button" :disabled="!previous" @click="$emit('step', -1)"
+            aria-label="查看消费记录上一周期"><w-icon name="back"></w-icon></button>
+          <label class="select-wrap period-select">
+            <span class="select-value">{{ C.periodLabel(period, periodKey) }}</span><w-icon name="down"></w-icon>
+            <select :value="periodKey" @change="$emit('update:periodKey', $event.target.value)" aria-label="选择消费记录时间">
+              <option v-for="key in options" :key="key" :value="key">{{ C.periodLabel(period, key) }}</option>
+            </select>
+          </label>
+          <button type="button" class="step-button" :disabled="!next" @click="$emit('step', 1)"
+            aria-label="查看消费记录下一周期"><w-icon name="arrow"></w-icon></button>
+        </div>
+        <div v-if="period === 'range'" class="ledger-date-range">
+          <label><span>开始日期</span><input type="date" :value="start" min="1900-01-01" max="2199-12-31"
+            @input="$emit('update:start', $event.target.value)" aria-label="消费记录开始日期" :aria-invalid="!!error" /></label>
+          <label><span>结束日期</span><input type="date" :value="end" min="1900-01-01" max="2199-12-31"
+            @input="$emit('update:end', $event.target.value)" aria-label="消费记录结束日期" :aria-invalid="!!error" /></label>
+        </div>
+        <p v-if="error" class="form-error ledger-range-error" role="alert">{{ error }}</p>
+        <p v-else class="small-note ledger-scope">{{ period === 'all' ? '全部记账时间' : period === 'range' ? start + ' 至 ' + end : C.spanLabel(C.range(period, periodKey)) }}</p>
+      </div>`,
+  };
   const app = Vue.createApp({
     setup() {
       const state = ref(C.initialState()),
@@ -83,6 +120,7 @@
         editing = ref(null),
         formError = ref(""),
         keepAdding = ref(false);
+      let editingOrigin = null;
       const dirty = computed(
         () => !!(form.value.amount || form.value.note || editing.value ||
           form.value.category !== "餐饮" || form.value.subcategory || form.value.date !== now.value),
@@ -203,12 +241,19 @@
         toast.value = null;
         form.value = blankForm();
         editing.value = null;
+        editingOrigin = null;
         formError.value = "";
         keepAdding.value = false;
         search.value = filter.value = filterSub.value = "";
         selected.value = [];
         batch.value = false;
         historyLimit.value = 60;
+        ledgerPeriod.value = "all";
+        ledgerKey.value = C.keyFor("month", now.value);
+        ledgerStart.value = now.value.slice(0, 7) + "-01";
+        ledgerEnd.value = now.value;
+        reportExpanded.value = "";
+        reportDetailLimit.value = 30;
         period.value = granularity.value = "month";
         periodKey.value = C.keyFor("month", now.value);
         reportCategory.value = "";
@@ -388,21 +433,42 @@
           editing.value = null;
           form.value = blankForm();
           notify(edited ? "修改已保存" : "记下了这一笔");
-          if (!keepAdding.value || edited) setTab("home");
+          if (edited) returnFromEdit();
+          else if (!keepAdding.value) setTab("home");
         }
       }
       async function editExpense(e) {
-        if (busy.value) return;
+        if (busy.value || !ready.value) return;
+        const target = store;
         if (
           dirty.value &&
           !(await ask("替换当前输入？", "记账页还有未保存的内容。", "打开记录"))
         )
           return;
-        editing.value = C.clone(e);
-        form.value = { ...e, amount: (e.amountCents / 100).toFixed(2) };
+        if (target !== store || busy.value || !ready.value) return;
+        const current = state.value.expenses.find((row) => row.id === e.id);
+        if (!current) { notify("这笔记录已不存在，请重新选择"); return; }
+        if (tab.value !== "add") editingOrigin = {
+          tab: tab.value, sheet: sheet.value === "history" ? "history" : "",
+          scroll: window.scrollY || 0,
+          sheetScroll: document.querySelector?.(".sheet-body")?.scrollTop || 0,
+        };
+        editing.value = C.clone(current);
+        form.value = { ...current, amount: (current.amountCents / 100).toFixed(2) };
         formError.value = "";
         sheet.value = "";
         setTab("add");
+      }
+      function returnFromEdit() {
+        const origin = editingOrigin;
+        editingOrigin = null;
+        setTab(origin?.tab || "home");
+        sheet.value = origin?.sheet || "";
+        nextTick(() => {
+          window.scrollTo({ top: origin?.scroll || 0, behavior: "instant" });
+          const body = origin?.sheet && document.querySelector?.(".sheet-body");
+          if (body) body.scrollTop = origin.sheetScroll;
+        });
       }
       async function cancelEdit() {
         if (busy.value) return;
@@ -420,8 +486,8 @@
         editing.value = null;
         form.value = blankForm();
         formError.value = "";
-        // "清空" keeps the user on the add page; only leaving an edit returns home.
-        if (wasEditing) setTab("home");
+        // "清空" stays on the add page; leaving an edit restores its source view.
+        if (wasEditing) returnFromEdit();
       }
       async function remove(ids) {
         const target = store;
@@ -446,7 +512,7 @@
         if (editing.value && ids.includes(editing.value.id)) {
           editing.value = null;
           form.value = blankForm();
-          setTab("home");
+          returnFromEdit();
         }
         notify(`已删除 ${result.result.length} 笔记录`, async () => {
           const restored = await commit((s) => {
@@ -465,8 +531,30 @@
         batch = ref(false),
         selected = ref([]),
         historyLimit = ref(60);
+      // Overview and the full ledger share only their date filter. Category/search
+      // filters remain local to the full ledger; exports always use the full user ledger.
+      const ledgerPeriod = ref("all"),
+        ledgerKey = ref(C.keyFor("month", now.value)),
+        ledgerStart = ref(now.value.slice(0, 7) + "-01"),
+        ledgerEnd = ref(now.value);
+      const ledgerError = computed(() => {
+        if (ledgerPeriod.value !== "range") return "";
+        if (!C.validDate(ledgerStart.value) || !C.validDate(ledgerEnd.value))
+          return "请选择有效的开始和结束日期（1900–2199 年）";
+        return ledgerStart.value > ledgerEnd.value ? "开始日期不能晚于结束日期" : "";
+      });
+      const ledgerRange = computed(() => ledgerError.value ? null :
+        ledgerPeriod.value === "range" ? { start: ledgerStart.value, end: ledgerEnd.value } :
+          C.range(ledgerPeriod.value, ledgerKey.value, now.value));
+      const ledgerRows = computed(() => C.within(sorted.value, ledgerRange.value));
+      const ledgerTotal = computed(() => C.sum(ledgerRows.value));
+      const ledgerOptions = computed(() => periodOptionsFor(ledgerPeriod.value, ledgerKey.value));
+      const { previous: ledgerPrevious, next: ledgerNext, step: stepLedger } = periodNavigation(() => ledgerPeriod.value, ledgerKey);
+      watch(ledgerPeriod, (type) => {
+        if (["week", "month", "year"].includes(type)) ledgerKey.value = C.keyFor(type, now.value);
+      });
       const history = computed(() =>
-        sorted.value.filter(
+        ledgerRows.value.filter(
           (e) =>
             (!filter.value || e.category === filter.value) &&
             (!filterSub.value || e.subcategory === filterSub.value) &&
@@ -476,7 +564,7 @@
                 .includes(search.value.trim().toLowerCase())),
         ),
       );
-      watch([search, filter, filterSub], () => {
+      watch([search, filter, filterSub, ledgerPeriod, ledgerKey, ledgerStart, ledgerEnd], () => {
         selected.value = [];
         historyLimit.value = 60;
       });
@@ -505,7 +593,7 @@
           total: C.sum(items),
         }));
       }
-      const recentGroups = computed(() => grouped(sorted.value.slice(0, 6)));
+      const recentGroups = computed(() => grouped(ledgerRows.value.slice(0, 6)));
       const historyGroups = computed(() =>
         grouped(history.value.slice(0, historyLimit.value)),
       );
@@ -550,6 +638,21 @@
       const reportGroups = computed(() =>
         C.breakdown(reportRows.value, reportCategory.value),
       );
+      const reportExpanded = ref(""), reportDetailLimit = ref(30);
+      const reportDetailRows = computed(() => !reportCategory.value || !reportExpanded.value ? [] :
+        reportRows.value.filter((e) => (e.subcategory || "未分类") === reportExpanded.value)
+          .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt));
+      const reportDetailGroups = computed(() => grouped(reportDetailRows.value.slice(0, reportDetailLimit.value)));
+      function toggleReportGroup(name) {
+        if (!reportCategory.value) { drill(name); return; }
+        if (!reportGroups.value.some((g) => g.name === name)) return;
+        reportExpanded.value = reportExpanded.value === name ? "" : name;
+        reportDetailLimit.value = 30;
+      }
+      watch([period, periodKey, reportCategory], () => {
+        reportExpanded.value = "";
+        reportDetailLimit.value = 30;
+      });
       const reportBuckets = computed(() =>
         C.buckets(
           reportRows.value,
@@ -619,6 +722,9 @@
       watch(trendType, (type) => { trendKey.value = C.keyFor(type, now.value); });
       watch(now, (current, previous) => {
         if (trendKey.value === C.keyFor(trendType.value, previous)) trendKey.value = C.keyFor(trendType.value, current);
+        if (["week", "month", "year"].includes(ledgerPeriod.value) &&
+          ledgerKey.value === C.keyFor(ledgerPeriod.value, previous))
+          ledgerKey.value = C.keyFor(ledgerPeriod.value, current);
       });
       const annualYears = computed(() => periodOptionsFor("year", annualYear.value));
       const { previous: annualPrevious, next: annualNext, step: stepAnnual } = periodNavigation(() => "year", annualYear);
@@ -1146,6 +1252,17 @@
         historyTotal,
         historyGroups,
         recentGroups,
+        ledgerPeriod,
+        ledgerKey,
+        ledgerStart,
+        ledgerEnd,
+        ledgerError,
+        ledgerRows,
+        ledgerTotal,
+        ledgerOptions,
+        ledgerPrevious,
+        ledgerNext,
+        stepLedger,
         dateLabel,
         toggleSelected,
         selectAll,
@@ -1161,6 +1278,11 @@
         reportRows,
         reportTotal,
         reportGroups,
+        reportExpanded,
+        reportDetailLimit,
+        reportDetailRows,
+        reportDetailGroups,
+        toggleReportGroup,
         reportBuckets,
         compareMode,
         comparison,
@@ -1224,6 +1346,7 @@
     },
   });
   app.component("w-icon", WalletIcon);
+  app.component("wallet-time-filter", TimeFilter);
   app.component("wallet-chart", WalletChart);
   app.mount("#app");
 })();
