@@ -2,7 +2,7 @@
  * ECharts 图表模块
  *
  * - option 工厂：柱状/饼图/趋势线（配色与原版一致）
- * - 图表管理器：懒 init、切类型时 dispose、ResizeObserver 自适应
+ * - 图表管理器：懒 init、保留隐藏图表、ResizeObserver 自适应
  *   （修复原版窗口尺寸变化后图表不自适应的问题）
  * - 饼图 tooltip 改用自定义 formatter 并对名称做 HTML 转义（子类名是用户输入）
  */
@@ -29,20 +29,28 @@
   // ---------- option 工厂 ----------
 
   function barOption(chartData, xAxisLabels, rotateLabels) {
-    const catNames = chartData.datasets.map((ds) => ds.name);
+    const datasets = chartData.datasets.filter(ds => ds.data.some(n => n > 0));
+    const catNames = datasets.map((ds) => ds.name);
+    const zoom = xAxisLabels.length > 12;
     return {
+      animation: false,
+      dataZoom: zoom ? [{ type: 'slider', bottom: 36, height: 16, start: 0, end: 100,
+        textStyle: { color: AXIS_TEXT }, borderColor: AXIS_LINE }] : [],
       tooltip: {
+        confine: true,
+        enterable: true,
+        extraCssText: 'max-height:180px;max-width:280px;overflow:auto;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums',
         trigger: 'axis',
         axisPointer: { type: 'shadow' },
         formatter: function (params) {
           if (!params || params.length === 0) return '';
           const label = escapeHtml(params[0].axisValue || params[0].name || '');
-          const items = params.filter((p) => p.seriesName !== '总量');
+          const items = params;
           let total = 0;
           items.forEach((p) => {
-            total += p.value || 0;
+            total += Math.round((p.value || 0) * 100);
           });
-          total = Math.round((total + Number.EPSILON) * 100) / 100;
+          total /= 100;
 
           let html = `<div style="font-weight:bold;margin-bottom:5px">${label}</div>`;
           html += `<div style="margin-bottom:5px">总计: ¥${total.toFixed(2)}</div>`;
@@ -56,6 +64,8 @@
         }
       },
       legend: {
+        type: 'scroll', pageTextStyle: { color: AXIS_TEXT },
+        pageIconColor: AXIS_TEXT, pageIconInactiveColor: AXIS_LINE,
         data: catNames,
         textStyle: { color: AXIS_TEXT },
         bottom: 0
@@ -63,8 +73,8 @@
       grid: {
         left: '3%',
         right: '4%',
-        bottom: '15%',
-        top: '3%',
+        bottom: zoom ? 72 : 42,
+        top: 18,
         containLabel: true
       },
       xAxis: {
@@ -79,10 +89,11 @@
         axisLine: { lineStyle: { color: AXIS_LINE } },
         splitLine: { lineStyle: { color: SPLIT_LINE } }
       },
-      series: chartData.datasets.map((ds) => ({
+      series: datasets.map((ds) => ({
         name: ds.name,
         type: 'bar',
         stack: 'total',
+        barMaxWidth: 56,
         data: ds.data,
         itemStyle: ds.itemStyle,
         emphasis: { focus: 'self' }
@@ -92,7 +103,11 @@
 
   function pieOption(pieData) {
     return {
+      animation: false,
       tooltip: {
+        confine: true,
+        enterable: true,
+        extraCssText: 'max-height:180px;max-width:280px;overflow:auto;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums',
         trigger: 'item',
         formatter: function (params) {
           const name = escapeHtml(params.name);
@@ -100,7 +115,10 @@
         }
       },
       legend: {
+        type: 'scroll', pageTextStyle: { color: AXIS_TEXT },
+        pageIconColor: AXIS_TEXT, pageIconInactiveColor: AXIS_LINE,
         orient: 'vertical',
+        formatter: value => value.length > 14 ? value.slice(0, 13) + '…' : value,
         right: 10,
         top: 'center',
         textStyle: { color: AXIS_TEXT }
@@ -110,7 +128,8 @@
           type: 'pie',
           radius: ['40%', '70%'],
           center: ['35%', '50%'],
-          avoidLabelOverlap: false,
+          avoidLabelOverlap: true,
+          stillShowZeroSum: false,
           itemStyle: {
             borderRadius: 4,
             borderColor: '#1e293b',
@@ -118,7 +137,7 @@
           },
           label: { show: false },
           emphasis: {
-            label: { show: true, fontSize: 14, fontWeight: 'bold' }
+            label: { show: false }
           },
           data: pieData
         }
@@ -128,7 +147,11 @@
 
   function trendOption(labels, data) {
     return {
+      animation: false,
       tooltip: {
+        confine: true,
+        enterable: true,
+        extraCssText: 'max-height:180px;max-width:280px;overflow:auto;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums',
         trigger: 'axis',
         formatter: function (params) {
           if (!params || !params.length) return '';
@@ -139,7 +162,7 @@
         left: '3%',
         right: '4%',
         bottom: '3%',
-        top: '3%',
+        top: 18,
         containLabel: true
       },
       xAxis: {
@@ -181,9 +204,10 @@
         ? new ResizeObserver((entries) => {
             entries.forEach((entry) => {
               const inst = instances.get(entry.target.id);
-              if (inst) {
+              if (inst && entry.contentRect.width > 0 && entry.contentRect.height > 0 &&
+                  (inst.getWidth() !== entry.target.clientWidth || inst.getHeight() !== entry.target.clientHeight)) {
                 try {
-                  inst.resize();
+                  inst.resize({ silent: true });
                 } catch (e) {
                   /* 容器已销毁时忽略 */
                 }
@@ -236,6 +260,7 @@
     }
 
     function disposeAll() {
+      observer?.disconnect();
       Array.from(instances.keys()).forEach(dispose);
     }
 

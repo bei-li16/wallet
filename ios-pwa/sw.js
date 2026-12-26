@@ -1,6 +1,6 @@
 /* Release the entire shell together; a waiting worker activates only on user request. */
 "use strict";
-const VERSION = "1.9.1-1";
+const VERSION = "1.10.0-1";
 const BASE = new URL("./", self.location.href);
 const PREFIX = "wallet-pwa:" + BASE.pathname + ":";
 const CACHE = PREFIX + VERSION;
@@ -47,6 +47,7 @@ self.addEventListener("activate", (event) =>
 self.addEventListener("message", (event) => {
   if (event.data?.type === "ACTIVATE_UPDATE") self.skipWaiting();
 });
+let repair;
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (
@@ -55,26 +56,24 @@ self.addEventListener("fetch", (event) => {
     !url.pathname.startsWith(BASE.pathname)
   )
     return;
-  // Only application shell files are cached, never imported/exported financial data.
-  if (
-    event.request.mode === "navigate" &&
-    (url.pathname === BASE.pathname ||
-      url.pathname === BASE.pathname + "index.html")
-  ) {
-    event.respondWith(
-      caches
-        .open(CACHE)
-        .then((cache) => cache.match(new URL("./index.html", BASE).href))
-        .then((cached) => cached || fetch(event.request)),
-    );
-    return;
-  }
-  const key = url.origin + url.pathname;
-  if (SHELL.includes(key))
-    event.respondWith(
-      caches
-        .open(CACHE)
-        .then((cache) => cache.match(key))
-        .then((cached) => cached || fetch(event.request)),
-    );
+  // Cache only a complete shell. A missing asset can mean eviction or a
+  // partially cleared cache. Refill the whole allowlist atomically, never
+  // individual responses or arbitrary query URLs.
+  const navigate = event.request.mode === "navigate" &&
+    (url.pathname === BASE.pathname || url.pathname === BASE.pathname + "index.html");
+  const key = navigate ? new URL("./index.html", BASE).href : url.origin + url.pathname;
+  if (!SHELL.includes(key)) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const cached = await cache.match(key);
+    if (cached) return cached;
+    if (!repair) repair = (async () => {
+      // Don't mix a new release into the old cache while an upgrade is waiting.
+      const worker = await fetch(self.location.href, { cache: "no-store" });
+      if (!worker.ok || !(await worker.text()).includes('const VERSION = "' + VERSION + '";')) return;
+      await cache.addAll(SHELL.map((entry) => new Request(entry, { cache: "reload" })));
+    })().finally(() => { repair = null; });
+    try { await repair; } catch { /* Still try to open the requested file online. */ }
+    return (await cache.match(key)) || fetch(event.request);
+  })());
 });

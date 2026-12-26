@@ -19,6 +19,28 @@ test('offline shell contains every script/style/icon and stays inside its deploy
   for (const match of html.matchAll(/(?:src|href)="(\.\/[^"#]+)"/g)) assert.ok(shell.includes(new URL(match[1], base).href), 'Uncached asset: ' + match[1]);
   assert.ok(handlers.install && handlers.activate && handlers.fetch && handlers.message);
 });
+
+test('evicted shell resources are atomically replenished only by the same release', async () => {
+  const current = vm.runInContext('VERSION',ctx);
+  let sets=0, available=false, version='later', response;
+  ctx.caches={ open:async()=>({
+    match: async key=> available ? {key} : undefined,
+    addAll: async requests=>{assert.deepEqual(Array.from(requests,r=>r.url),shell); available=true; sets++;},
+  })};
+  ctx.fetch=async req=>req===ctx.self.location.href ? {ok:true,text:async()=>`const VERSION = "${version}";`} : 'network';
+  function request(){
+    handlers.fetch({request:{method:'GET',url:base+'js/app.js?utm=ignored'}, respondWith:r=>response=r});
+    return response;
+  }
+  assert.equal(await request(),'network');
+  assert.equal(sets,0);
+  version=current;
+  const pair=await Promise.all([request(),request()]);
+  assert.equal(pair[0].key,base+'js/app.js');
+  assert.equal(sets,1);
+  assert.equal((await request()).key,base+'js/app.js');
+  assert.equal(sets,1);
+});
 test('manifest installation identity is relative and PNG dimensions match its icon declarations', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.webmanifest'), 'utf8'));
   assert.equal(manifest.scope, './'); assert.equal(manifest.start_url, './'); assert.equal(manifest.display, 'standalone');

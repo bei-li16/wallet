@@ -69,17 +69,18 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
   <script>!function(e,t){"object"==typeof exports&&"undefined"!=typeof module?module.exports=t():"function"==typeof define&&define.amd?define(t):(e="undefined"!=typeof globalThis?globalThis:e||self).dayjs_plugin_isSameOrAfter=t()}(this,(function(){"use strict";return function(e,t){t.prototype.isSameOrAfter=function(e,t){return this.isSame(e,t)||this.isAfter(e,t)}}}));</script>
   <script>!function(e,i){"object"==typeof exports&&"undefined"!=typeof module?module.exports=i():"function"==typeof define&&define.amd?define(i):(e="undefined"!=typeof globalThis?globalThis:e||self).dayjs_plugin_isSameOrBefore=i()}(this,(function(){"use strict";return function(e,i){i.prototype.isSameOrBefore=function(e,i){return this.isSame(e,i)||this.isBefore(e,i)}}}));</script>
   <link rel="stylesheet" href="css/style.css">
-  <style>
-    /* Subcategory delete button */
-    .subcategory-delete { margin-left:4px; opacity:0.6; font-size:10px; cursor:pointer; }
-    .subcategory-delete:hover { opacity:1; }
-  </style>
 </head>
 <body>
-  <div id="app">
+  <div id="app" v-cloak>
+    <div v-if="notice" class="notice" :class="{ error: failed }" role="status">
+      <span>{{ notice }}</span>
+      <button type="button" v-if="undo" @click="undoDelete">撤销</button>
+      <button type="button" aria-label="关闭提示" @click="dismissNotice">×</button>
+    </div>
     <!-- Home Tab -->
     <div v-show="currentTab === 'home'" class="page">
       <h1 class="page-title">首页</h1>
+      <p v-if="loadWarning" role="alert" class="load-warning">{{ loadWarning }}</p>
 
       <!-- Budget Progress -->
       <div class="budget-card">
@@ -100,7 +101,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
       </div>
 
       <!-- Quick Stats -->
-      <div class="stat-grid">
+      <div class="stat-grid mb-4">
         <div class="stat-card">
           <div class="stat-label">今日</div>
           <div class="stat-value">{{ formatAmount(todayTotal) }}</div>
@@ -120,17 +121,13 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
       </div>
 
       <!-- Import/Export -->
-      <div class="flex gap-2 mb-4">
+      <div class="flex gap-2 flex-wrap mb-4">
         <button class="btn btn-secondary" @click="manualExport">
           导出CSV
         </button>
         <button class="btn btn-secondary" @click="triggerCSVImport">
           导入CSV
         </button>
-      </div>
-
-      <!-- Batch Mode Toggle -->
-      <div class="batch-controls mb-4">
         <button
           v-if="!batchMode && filteredExpenses.length > 0"
           class="btn btn-secondary"
@@ -138,56 +135,72 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
         >
           批量删除
         </button>
-        <div v-if="batchMode" class="batch-actions">
+      </div>
+
+      <input type="search" class="mb-4" v-model.trim="query" placeholder="搜索备注、分类或日期" aria-label="搜索消费记录">
+
+      <div v-if="batchMode" class="batch-actions mb-4">
           <span class="text-sm text-gray-400">已选择 {{ selectedExpenses.length }} 条</span>
-          <button class="btn btn-secondary btn-sm" @click="selectAllInFilter">全选</button>
+          <button class="btn btn-secondary btn-sm" @click="selectAllInFilter">全选已显示</button>
           <button class="btn btn-secondary btn-sm" @click="deselectAll">取消全选</button>
           <button class="btn btn-danger btn-sm" @click="batchDelete">批量删除</button>
           <button class="btn btn-secondary btn-sm" @click="cancelBatch">退出</button>
-        </div>
       </div>
+
+      <details class="date-filter mb-4">
+        <summary>日期范围{{ fromDate || toDate ? ' · ' + (fromDate || '最早') + ' 至 ' + (toDate || '不限') : '' }}</summary>
+        <div class="flex flex-wrap gap-2">
+          <label>起始日期<input type="date" v-model="fromDate" :max="toDate || undefined"></label>
+          <label>结束日期<input type="date" v-model="toDate" :min="fromDate || undefined"></label>
+          <button class="btn btn-secondary" @click="fromDate = ''; toDate = ''">重置日期</button>
+        </div>
+        <p v-if="fromDate && toDate && fromDate > toDate" role="alert">起始日期不能晚于结束日期</p>
+      </details>
 
       <!-- Category Filter -->
       <div class="chip-group">
-        <span
+        <button type="button"
           v-for="cat in categories"
           :key="cat.name"
           class="tag cursor-pointer"
           :class="{ active: filterCategory === cat.name }"
+          :aria-pressed="filterCategory === cat.name"
           @click="toggleCategoryFilter(cat.name)"
           :style="{ '--tag-color': cat.color }"
         >
           {{ cat.icon }} {{ cat.name }}
-        </span>
+        </button>
       </div>
 
       <div v-if="filterCategory && availableFilterSubcategories.length > 0" class="chip-group">
-        <span
+        <button type="button"
           class="tag cursor-pointer"
           :class="{ active: filterSubcategory === null }"
           @click="setSubcategoryFilter(null)"
         >
           全部子类
-        </span>
-        <span
+        </button>
+        <button type="button"
           v-for="sub in availableFilterSubcategories"
           :key="sub"
           class="tag cursor-pointer"
           :class="{ active: filterSubcategory === sub }"
+          :aria-pressed="filterSubcategory === sub"
           @click="toggleSubcategoryFilter(sub)"
         >
           {{ sub }}
-        </span>
+        </button>
       </div>
 
       <!-- Recent Expenses -->
-      <div class="card">
-        <div class="card-title">最近消费</div>
+      <div class="list-heading">
+        <h2>{{ query || filterCategory || fromDate || toDate ? '筛选结果' : '最近消费' }}</h2>
+        <span>共 {{ filteredExpenses.length }} 笔 · {{ formatAmount(filteredTotal) }}</span>
       </div>
 
       <div v-if="loaded && filteredExpenses.length === 0" class="empty-state">
         <div class="empty-state-icon">📝</div>
-        <div class="empty-state-text">暂无消费记录</div>
+        <div class="empty-state-text">{{ loadWarning ? '本地数据需检查' : query || filterCategory || fromDate || toDate ? '没有符合条件的记录' : '暂无消费记录' }}</div>
       </div>
 
       <ul v-else class="expense-list">
@@ -197,14 +210,16 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           class="expense-item"
           tabindex="0"
           role="button"
-          @click="editExpense(expense)"
-          @keydown.enter="editExpense(expense)"
+          @click="batchMode ? toggleSelect(expense.id) : editExpense(expense)"
+          @keydown.enter.self.prevent="batchMode ? toggleSelect(expense.id) : editExpense(expense)"
+          @keydown.space.self.prevent="batchMode ? toggleSelect(expense.id) : editExpense(expense)"
         >
           <div v-if="batchMode" class="checkbox-wrapper">
             <input
               type="checkbox"
               class="checkbox"
-              :checked="selectedExpenses.includes(expense.id)"
+              :checked="selectedIds.has(expense.id)"
+              :aria-label="'选择' + expense.date + '的' + expense.subcategory + formatAmount(expense.amount)"
               @click.stop
               @change="toggleSelect(expense.id)"
             >
@@ -217,7 +232,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           </div>
           <div class="expense-info">
             <div class="expense-category">{{ expense.category }} - {{ expense.subcategory }}</div>
-            <div v-if="expense.note" class="text-xs text-gray-500">{{ expense.note }}</div>
+            <div v-if="expense.note" class="expense-note">{{ expense.note }}</div>
             <div class="expense-date">{{ formatDate(expense.date) }}</div>
           </div>
           <div class="expense-amount">{{ formatAmount(expense.amount) }}</div>
@@ -226,22 +241,24 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           </div>
         </li>
       </ul>
+      <button v-if="filteredExpenses.length > visibleCount" class="btn btn-secondary btn-block"
+        @click="visibleCount += 40">显示更多（剩余 {{ filteredExpenses.length - visibleCount }} 笔）</button>
 
     </div>
 
     <!-- Add/Edit Tab -->
     <div v-show="currentTab === 'add'" class="page">
-      <h1 class="page-title">{{ editingId ? '编辑记录' : '记一笔' }}</h1>
+      <h1 class="page-title">{{ editingId !== null ? '编辑记录' : '记一笔' }}</h1>
 
       <div class="card">
         <div class="form-group">
-          <label class="form-label">日期</label>
-          <input type="date" v-model="expenseForm.date">
+          <label class="form-label" for="entry-date">日期</label>
+          <input id="entry-date" type="date" v-model="expenseForm.date">
         </div>
 
         <div class="form-group">
-          <label class="form-label">金额 (元)</label>
-          <input
+          <label class="form-label" for="entry-amount">金额 (元)</label>
+          <input id="entry-amount" inputmode="decimal"
             type="number"
             v-model.number="expenseForm.amount"
             placeholder="0.00"
@@ -259,6 +276,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
               type="button"
               class="category-btn"
               :class="{ selected: expenseForm.category === cat.name }"
+              :aria-pressed="expenseForm.category === cat.name"
               @click="selectCategory(cat.name)"
             >
               <span class="category-btn-icon">{{ cat.icon }}</span>
@@ -270,28 +288,29 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
         <div class="form-group">
           <label class="form-label">子类别</label>
           <div class="chip-group">
-            <span
+            <button type="button"
               v-for="sub in currentSubcategories"
               :key="sub"
               class="tag cursor-pointer"
               :class="{ active: expenseForm.subcategory === sub }"
-              @click="expenseForm.subcategory = sub"
+              :aria-pressed="expenseForm.subcategory === sub"
+              @click="expenseForm.subcategory = sub; showCustomSubcategory = false"
             >
               {{ sub }}
-            </span>
-            <span
+            </button>
+            <button type="button"
               class="tag cursor-pointer"
-              :class="{ active: expenseForm.subcategory === customSubcategory && !currentSubcategories.includes(customSubcategory) }"
+              :class="{ active: showCustomSubcategory }" :disabled="!expenseForm.category"
               @click="showCustomSubcategory = !showCustomSubcategory"
             >
               + 自定义
-            </span>
+            </button>
           </div>
           <input
             v-if="showCustomSubcategory"
             type="text"
             v-model="customSubcategory"
-            placeholder="输入自定义子类别"
+            aria-label="输入自定义子类别" placeholder="输入自定义子类别"
             class="mt-2"
             @keyup.enter="confirmAddSubcategory"
           >
@@ -305,24 +324,21 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
         </div>
 
         <div class="form-group">
-          <label class="form-label">备注 (可选)</label>
-          <input
-            type="text"
-            v-model="expenseForm.note"
-            placeholder="添加备注..."
-          >
+          <label class="form-label" for="entry-note">备注 (可选)</label>
+          <textarea rows="2" id="entry-note" v-model="expenseForm.note" placeholder="添加备注..."></textarea>
         </div>
 
         <div class="form-row">
-          <button class="btn btn-primary" @click="saveExpense">
-            {{ editingId ? '保存修改' : '添加记录' }}
+          <button class="btn btn-primary" @click="saveExpense(false)">
+            {{ editingId !== null ? '保存修改' : '添加记录' }}
           </button>
-          <button v-if="editingId" class="btn btn-secondary" @click="cancelEdit">
+          <button v-if="editingId === null" class="btn btn-secondary" @click="saveExpense(true)">保存并继续</button>
+          <button v-else class="btn btn-secondary" @click="cancelEdit">
             取消
           </button>
         </div>
 
-        <button v-if="editingId" class="btn btn-danger btn-block mt-4" @click="deleteCurrentExpense">
+        <button v-if="editingId !== null" class="btn btn-danger btn-block mt-4" @click="deleteCurrentExpense">
           删除此记录
         </button>
       </div>
@@ -336,16 +352,14 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
             <span
               v-for="sub in subs"
               :key="sub"
-              class="tag text-xs cursor-pointer"
+              class="tag text-xs"
             >
               {{ sub }}
-              <span
+              <button type="button"
                 class="subcategory-delete"
                 @click.stop="deleteSubcategory(mainCat, sub)"
-                aria-label="删除子类别"
-              >
-                ×
-              </span>
+                :aria-label="'删除子类别' + sub"
+              >×</button>
             </span>
           </div>
         </div>
@@ -414,9 +428,9 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
       </div>
 
       <!-- Specific Period Selector (for week/month/year) -->
-      <div v-if="reportPeriod !== 'all' && hasAvailablePeriods" class="mb-4">
-        <select v-model="reportSpecificPeriod" class="period-select">
-          <option value="">全部{{ periodLabel }}</option>
+      <div v-if="currentTab === 'report' && reportPeriod !== 'all' && hasAvailablePeriods" class="mb-4">
+        <select aria-label="查看指定周期" v-model="reportSpecificPeriod" class="period-select">
+          <option value="">{{ periodLabel }}</option>
           <option v-for="p in availablePeriods" :key="p.value" :value="p.value">
             {{ p.label }}
           </option>
@@ -424,11 +438,12 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
       </div>
 
       <!-- Period Comparison / Total Summary -->
+      <template v-if="currentTab === 'report'">
       <div v-if="reportPeriod !== 'all'" class="card mb-4">
-        <div class="flex justify-between items-center">
+        <div class="flex flex-wrap gap-2 justify-between items-center">
           <div>
             <div class="text-sm text-gray-400">{{ specificPeriodLabel || periodLabel }} vs 上期</div>
-            <div class="flex gap-4 mt-2">
+            <div class="flex flex-wrap gap-2 mt-2">
               <div>
                 <span class="text-gray-500">本期:</span>
                 <span class="font-bold ml-1">{{ formatAmount(currentPeriodTotal) }}</span>
@@ -443,7 +458,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
             class="text-lg font-bold"
             :class="periodChange >= 0 ? 'text-red-400' : 'text-green-400'"
           >
-            {{ periodChange >= 0 ? '+' : '' }}{{ periodChange.toFixed(1) }}%
+            {{ prevPeriodTotal ? (periodChange >= 0 ? '+' : '') + periodChange.toFixed(1) + '%' : '上期无支出' }}
           </div>
         </div>
       </div>
@@ -452,26 +467,51 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
       <div v-if="reportPeriod === 'all'" class="card mb-4">
         <div class="flex justify-between items-center">
           <div>
-            <div class="text-sm text-gray-400">全部消费记录</div>
-            <div class="flex gap-4 mt-2">
+            <div class="text-sm text-gray-400">{{ reportCategory === TOTAL_KEY ? '全部消费记录' : reportCategory }}</div>
+            <div class="flex flex-wrap gap-2 mt-2">
               <div>
                 <span class="text-gray-500">总消费:</span>
-                <span class="font-bold ml-1">{{ formatAmount(totalAllExpenses) }}</span>
+                <span class="font-bold ml-1">{{ formatAmount(currentPeriodTotal) }}</span>
               </div>
               <div>
                 <span class="text-gray-500">记录数:</span>
-                <span class="font-bold ml-1">{{ expenses.length }} 笔</span>
+                <span class="font-bold ml-1">{{ reportRows.length }} 笔</span>
               </div>
             </div>
           </div>
         </div>
       </div>
 
+      </template>
+
       <!-- Chart -->
       <div class="card">
         <div class="card-title">{{ reportPeriod === 'all' ? '全部消费' : (specificPeriodLabel || periodLabel) }} - {{ reportCategory }}</div>
-        <div v-show="reportChartType === 'bar'" ref="barChart" class="chart-container"></div>
-        <div v-show="reportChartType === 'pie'" ref="pieChart" class="chart-container"></div>
+        <div v-if="currentTab === 'report' && !reportRows.length" class="empty-state">本期暂无消费记录</div>
+        <div v-show="currentTab === 'report' && reportRows.length && reportChartType === 'bar'" ref="barChart" class="chart-container"></div>
+        <div v-show="currentTab === 'report' && reportRows.length && reportChartType === 'pie'" ref="pieChart" class="chart-container"></div>
+        <div v-if="currentTab === 'report' && reportRows.length" class="report-list">
+          <template v-for="g in reportGroups" :key="g.name">
+            <button class="report-row" @click="openGroup(g.name)"
+              :aria-expanded="reportCategory === TOTAL_KEY ? undefined : expanded === g.name">
+              <span class="swatch" :style="{ background: g.itemStyle.color }"></span>
+              <span>{{ g.name }}</span>
+              <strong>{{ formatAmount(g.value) }}</strong>
+              <span aria-hidden="true">{{ reportCategory === TOTAL_KEY ? '›' : expanded === g.name ? '−' : '+' }}</span>
+            </button>
+            <div v-if="expanded === g.name && reportCategory !== TOTAL_KEY" class="report-items">
+              <button v-for="e in details.slice(0, detailCount)" :key="e.id" class="report-row"
+                :data-entry="e.id" @click="editExpense(e)">
+                <span>{{ e.date }}<br>{{ e.note || e.subcategory || '未分类' }}</span>
+                <strong>{{ formatAmount(e.amount) }}</strong>
+                <span aria-hidden="true">›</span>
+              </button>
+              <button v-if="detailCount < details.length" class="btn btn-block btn-secondary" @click="detailCount += 40">
+                显示更多（剩余 {{ details.length - detailCount }} 笔）
+              </button>
+            </div>
+          </template>
+        </div>
       </div>
     </div>
 
@@ -485,7 +525,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
         <div class="form-row">
           <input
             type="number"
-            v-model.number="budget"
+            v-model.number="budget" aria-label="月预算" min="0" step="0.01"
             placeholder="设置月预算..."
             @change="saveBudget"
           >
@@ -519,13 +559,15 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
             年
           </button>
         </div>
-        <div ref="trendChart" class="chart-container"></div>
+        <div v-if="!expenses.length" class="empty-state">记下第一笔消费后，可在这里查看趋势</div>
+        <div v-show="expenses.length" ref="trendChart" class="chart-container"></div>
       </div>
 
       <!-- Category Distribution -->
       <div class="card">
-        <div class="card-title">类别占比</div>
-        <div ref="categoryChart" class="chart-container"></div>
+        <div class="card-title">今年类别占比</div>
+        <div v-if="!yearTotal" class="empty-state">今年暂无支出</div>
+        <div v-show="yearTotal" ref="categoryChart" class="chart-container"></div>
       </div>
 
       <!-- CSV Sync Status -->
@@ -545,8 +587,8 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
     </div>
 
     <!-- Tab Navigation -->
-    <nav class="tab-nav">
-      <div
+    <nav class="tab-nav" aria-label="主导航">
+      <button :aria-current="currentTab === tab.id ? 'page' : undefined"
         v-for="tab in tabs"
         :key="tab.id"
         class="tab-item"
@@ -555,7 +597,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
       >
         <span class="tab-icon">{{ tab.icon }}</span>
         <span>{{ tab.name }}</span>
-      </div>
+      </button>
     </nav>
     <input type="file" ref="fileInput" accept=".csv" style="display:none" @change="handleFileImport">
   </div>
@@ -565,7 +607,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
     dayjs.extend(dayjs_plugin_isSameOrAfter);
     dayjs.extend(dayjs_plugin_isSameOrBefore);
 
-    const { createApp, ref, computed, watch, onMounted, onUnmounted, nextTick } = Vue;
+    const { createApp, ref, shallowRef, computed, watch, onMounted, onUnmounted, nextTick } = Vue;
 
     const CATEGORY_CONFIG = {
       '餐饮': { icon: '🍜', color: '#f59e0b' },
@@ -621,7 +663,19 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
 
         // State
         const currentTab = ref('home');
-        const expenses = ref([]);
+        // Records are immutable snapshots. Commit only after the storage write succeeds.
+        const expenses = shallowRef([]);
+        const today = ref(dayjs().format('YYYY-MM-DD'));
+        const query = ref('');
+        const fromDate = ref(''), toDate = ref('');
+        const expanded = ref(null), detailCount = ref(20);
+        const visibleCount = ref(20);
+        const notice = ref('');
+        const failed = ref(false);
+        const undo = shallowRef(null);
+        const loadWarning = ref('');
+        let noticeTimer, dayTimer, readOnly = false;
+        const saved = new Map();
         const subcategories = ref({ ...DEFAULT_SUBCATEGORIES });
         const budget = ref(0);
         const barChart = ref(null);
@@ -658,6 +712,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
         // Batch mode
         const batchMode = ref(false);
         const selectedExpenses = ref([]);
+        const selectedIds = computed(() => new Set(selectedExpenses.value));
         const filterCategory = ref(null);
         const filterSubcategory = ref(null);
 
@@ -670,84 +725,57 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
         // Computed
         const currentSubcategories = computed(() => {
           if (!expenseForm.value.category) return [];
-          return subcategories.value[expenseForm.value.category] || [];
+          const { category, subcategory } = expenseForm.value;
+          const options = ownSubs(category);
+          return subcategory && !options.includes(subcategory) ? [...options, subcategory] : options;
         });
 
+        // ISO day keys sort chronologically. Keep the original insertion order on equal dates.
+        const ordered = computed(() => [...expenses.value].sort((a, b) =>
+          a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
         const filteredExpenses = computed(() => {
-          try {
-            if (!expenses.value || !Array.isArray(expenses.value)) return [];
-            return expenses.value.filter(e => {
-              if (filterCategory.value && e.category !== filterCategory.value) {
-                return false;
-              }
-              if (filterSubcategory.value && e.subcategory !== filterSubcategory.value) {
-                return false;
-              }
-              return true;
-            });
-          } catch (e) {
-            console.error('filteredExpenses error:', e);
-            return [];
-          }
+          const cat = filterCategory.value, sub = filterSubcategory.value;
+          const term = query.value.toLowerCase();
+          const from = fromDate.value, to = toDate.value;
+          if (!cat && !sub && !term && !from && !to) return ordered.value;
+          return ordered.value.filter(e =>
+            (!cat || e.category === cat) && (!sub || e.subcategory === sub) &&
+            (!from || e.date >= from) && (!to || e.date <= to) &&
+            (!term || [e.date, e.category, e.subcategory, e.note].some(s => s?.toLowerCase().includes(term))));
         });
 
         const availableFilterSubcategories = computed(() => {
-          try {
-            if (!filterCategory.value || !expenses.value || !Array.isArray(expenses.value)) return [];
-            return Array.from(
-              new Set(
-                expenses.value
-                  .filter(e => e.category === filterCategory.value && e.subcategory)
-                  .map(e => e.subcategory)
-              )
-            ).sort((a, b) => a.localeCompare(b, 'zh-CN'));
-          } catch (e) {
-            console.error('availableFilterSubcategories error:', e);
-            return [];
+          const cat = filterCategory.value;
+          const subs = new Set();
+          if (cat) for (const e of expenses.value) {
+            if (e.category === cat && e.subcategory) subs.add(e.subcategory);
           }
+          return [...subs].sort((a, b) => a.localeCompare(b, 'zh-CN'));
         });
 
-        const filteredRecentExpenses = computed(() => {
-          try {
-            if (!filteredExpenses.value || !Array.isArray(filteredExpenses.value)) return [];
-            return [...filteredExpenses.value]
-              .sort((a, b) => new Date(b.date) - new Date(a.date))
-              .slice(0, 20);
-          } catch (e) {
-            console.error('filteredRecentExpenses error:', e);
-            return [];
+        const filteredRecentExpenses = computed(() => filteredExpenses.value.slice(0, visibleCount.value));
+        const cents = amount => Math.round(amount * 100);
+        const sumCents = rows => rows.reduce((sum, e) => sum + cents(e.amount), 0);
+        const filteredTotal = computed(() => sumCents(filteredExpenses.value) / 100);
+
+        const stats = computed(() => {
+          const day = today.value, month = day.slice(0, 7), year = day.slice(0, 4);
+          const { start, end } = getPeriodRange('week');
+          const first = start.format('YYYY-MM-DD'), last = end.format('YYYY-MM-DD');
+          const totals = { day: 0, week: 0, month: 0, year: 0 };
+          for (const e of expenses.value) {
+            const amount = cents(e.amount);
+            if (e.date === day) totals.day += amount;
+            if (e.date >= first && e.date <= last) totals.week += amount;
+            if (e.date.startsWith(month)) totals.month += amount;
+            if (e.date.startsWith(year)) totals.year += amount;
           }
+          return totals;
         });
-
-        const todayTotal = computed(() => {
-          const today = dayjs().format('YYYY-MM-DD');
-          return expenses.value
-            .filter(e => e.date === today)
-            .reduce((sum, e) => sum + e.amount, 0);
-        });
-
-        const weekTotal = computed(() => {
-          const start = dayjs().startOf('week').format('YYYY-MM-DD');
-          const end = dayjs().endOf('week').format('YYYY-MM-DD');
-          return expenses.value
-            .filter(e => e.date >= start && e.date <= end)
-            .reduce((sum, e) => sum + e.amount, 0);
-        });
-
-        const currentMonthTotal = computed(() => {
-          const start = dayjs().startOf('month').format('YYYY-MM-DD');
-          const end = dayjs().endOf('month').format('YYYY-MM-DD');
-          return expenses.value
-            .filter(e => e.date >= start && e.date <= end)
-            .reduce((sum, e) => sum + e.amount, 0);
-        });
-
-        const yearTotal = computed(() => {
-          const year = dayjs().year();
-          return expenses.value
-            .filter(e => dayjs(e.date).year() === year)
-            .reduce((sum, e) => sum + e.amount, 0);
-        });
+        const todayTotal = computed(() => stats.value.day / 100);
+        const weekTotal = computed(() => stats.value.week / 100);
+        const currentMonthTotal = computed(() => stats.value.month / 100);
+        const yearTotal = computed(() => stats.value.year / 100);
 
         const budgetProgress = computed(() => {
           if (budget.value <= 0) return 0;
@@ -766,132 +794,66 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           return labels[reportPeriod.value] || '';
         });
 
-        // Shared helper: filter expenses by date range and category
-        function getFilteredPeriodTotal(startStr, endStr) {
-          return expenses.value
-            .filter(exp => {
-              if (exp.date >= startStr && exp.date <= endStr) {
-                if (reportCategory.value !== TOTAL_KEY) {
-                  return exp.category === reportCategory.value;
-                }
-                return true;
-              }
-              return false;
-            })
-            .reduce((sum, exp) => sum + exp.amount, 0);
+        function rowsInRange(range) {
+          const cat = reportCategory.value;
+          if (!range && cat === TOTAL_KEY) return expenses.value;
+          const first = range?.start.format('YYYY-MM-DD'), last = range?.end.format('YYYY-MM-DD');
+          return expenses.value.filter(e => (cat === TOTAL_KEY || e.category === cat) &&
+            (!range || (e.date >= first && e.date <= last)));
         }
 
-        const currentPeriodTotal = computed(() => {
-          if (reportPeriod.value === 'all') {
-            return expenses.value.reduce((sum, e) => sum + e.amount, 0);
-          }
-          const { start, end } = getPeriodRange(reportPeriod.value, reportSpecificPeriod.value);
-          return getFilteredPeriodTotal(start.format('YYYY-MM-DD'), end.format('YYYY-MM-DD'));
+        const reportRows = computed(() => rowsInRange(reportPeriod.value === 'all' ? null :
+          getPeriodRange(reportPeriod.value, reportSpecificPeriod.value)));
+        const reportGroups = computed(() => groupExpenses(reportRows.value, reportCategory.value !== TOTAL_KEY));
+        const details = computed(() => {
+          const name = expanded.value;
+          if (name === null) return [];
+          const ids = new Set(reportRows.value.filter(e => groupName(e, true) === name).map(e => e.id));
+          return ordered.value.filter(e => ids.has(e.id));
         });
 
-        const prevPeriodTotal = computed(() => {
-          if (reportPeriod.value === 'all') return 0;
-          const r = getPrevPeriodRange(reportPeriod.value, reportSpecificPeriod.value);
-          if (!r) return 0;
-          return getFilteredPeriodTotal(r.start.format('YYYY-MM-DD'), r.end.format('YYYY-MM-DD'));
-        });
+        function openGroup(name) {
+          if (reportCategory.value === TOTAL_KEY) reportCategory.value = name;
+          else expanded.value = expanded.value === name ? null : name;
+          detailCount.value = 20;
+        }
 
-        const periodChange = computed(() => {
-          if (prevPeriodTotal.value === 0) return 0;
-          return ((currentPeriodTotal.value - prevPeriodTotal.value) / prevPeriodTotal.value) * 100;
-        });
+        const currentPeriodTotal = computed(() => sumCents(reportRows.value) / 100);
+        const prevPeriodTotal = computed(() => reportPeriod.value === 'all' ? 0 :
+          sumCents(rowsInRange(getPrevPeriodRange(reportPeriod.value, reportSpecificPeriod.value))) / 100);
+        const periodChange = computed(() => prevPeriodTotal.value ?
+          (currentPeriodTotal.value / prevPeriodTotal.value - 1) * 100 : 0);
 
-        // Available specific periods based on expense data
+        function periodName(p) {
+          if (!p) return '';
+          if (reportPeriod.value === 'week') return getWeekDateRangeLabel(p);
+          if (reportPeriod.value === 'month') return p.slice(0, 4) + '年' + Number(p.slice(5)) + '月';
+          return p + '年';
+        }
         const availablePeriods = computed(() => {
-          try {
-            if (reportPeriod.value === 'all') return [];
-            if (!expenses.value || !Array.isArray(expenses.value) || !expenses.value.length) return [];
-
-            const periods = new Set();
-            const now = dayjs();
-
-            // Add periods from actual expense data
-            expenses.value.forEach(e => {
-              const d = dayjs(e.date);
-              if (reportPeriod.value === 'week') {
-                // Use ISO week format: YYYY-Www
-                periods.add(getISOWeekString(d));
-              } else if (reportPeriod.value === 'month') {
-                periods.add(d.format('YYYY-MM'));
-              } else if (reportPeriod.value === 'year') {
-                periods.add(d.format('YYYY'));
-              }
-            });
-
-            // Add current period if not in the list
-            if (reportPeriod.value === 'week') {
-              periods.add(getISOWeekString(now));
-            } else if (reportPeriod.value === 'month') {
-              periods.add(now.format('YYYY-MM'));
-            } else if (reportPeriod.value === 'year') {
-              periods.add(now.format('YYYY'));
-            }
-
-            // Sort periods
-            const sorted = Array.from(periods).sort();
-
-            // Return with labels
-            return sorted.map(p => {
-              let label;
-              if (reportPeriod.value === 'week') {
-                label = getWeekDateRangeLabel(p);
-              } else if (reportPeriod.value === 'month') {
-                label = `${p.slice(0, 4)}年${parseInt(p.slice(5))}月`;
-              } else if (reportPeriod.value === 'year') {
-                label = `${p}年`;
-              }
-              return { value: p, label };
-            }).reverse(); // Most recent first
-          } catch (e) {
-            console.error('availablePeriods error:', e);
-            return [];
-          }
+          const unit = reportPeriod.value;
+          if (unit === 'all') return [];
+          const len = { week: 10, month: 7, year: 4 }[unit];
+          const dates = new Set([today.value.slice(0, len)]);
+          for (const e of expenses.value) dates.add(e.date.slice(0, len));
+          const keys = unit === 'week' ? new Set(Array.from(dates, getISOWeekString)) : dates;
+          return [...keys].sort().reverse().map(value => ({ value, label: periodName(value) }));
         });
-
-        // Has available periods
-        const hasAvailablePeriods = computed(() => {
-          return Array.isArray(availablePeriods.value) && availablePeriods.value.length > 0;
-        });
-
-        // Specific period label for display
-        const specificPeriodLabel = computed(() => {
-          if (!reportSpecificPeriod.value) return '';
-          const p = reportSpecificPeriod.value;
-          if (reportPeriod.value === 'week') {
-            return getWeekDateRangeLabel(p);
-          } else if (reportPeriod.value === 'month') {
-            return `${p.slice(0, 4)}年${parseInt(p.slice(5))}月`;
-          } else if (reportPeriod.value === 'year') {
-            return `${p}年`;
-          }
-          return p;
-        });
-
-        const allChartData = computed(() => {
-          return getAllTimeChartData();
-        });
-
-        const totalAllExpenses = computed(() => {
-          if (!expenses.value) return 0;
-          return expenses.value.reduce((sum, e) => sum + e.amount, 0);
-        });
+        const hasAvailablePeriods = computed(() => availablePeriods.value.length > 0);
+        const specificPeriodLabel = computed(() => periodName(reportSpecificPeriod.value));
 
         // Methods
         function generateId() {
           return Date.now().toString(36) + Math.random().toString(36).substring(2);
         }
 
+        const numberFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         function formatAmount(amount) {
-          return '¥' + (amount || 0).toFixed(2);
+          return '¥' + numberFormat.format(amount || 0);
         }
 
         function formatDate(date) {
-          return dayjs(date).format('MM-DD');
+          return date.startsWith(today.value.slice(0, 4)) ? date.slice(5) : date;
         }
 
         function getCategoryIcon(category) {
@@ -914,7 +876,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
 
         // Shared ISO 8600 week-1 Monday (the Monday of the week containing Jan 4)
         function getISOWeek1Monday(year) {
-          const jan4 = dayjs().year(year).month(0).date(4);
+          const jan4 = dayjs(new Date(year, 0, 4));
           const dow = jan4.day(); // 0=Sun ... 6=Sat
           return jan4.subtract(dow === 0 ? 6 : dow - 1, 'day');
         }
@@ -976,46 +938,17 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
             }
           }
 
-          const now = dayjs();
+          const now = dayjs(today.value);
           if (period === 'week') {
-            return { start: now.startOf('week'), end: now.endOf('week') };
-          } else if (period === 'month') {
-            return { start: now.startOf('month'), end: now.endOf('month') };
-          } else if (period === 'year') {
-            return { start: now.startOf('year'), end: now.endOf('year') };
+            const start = now.subtract((now.day() + 6) % 7, 'day');
+            return { start, end: start.add(6, 'day') };
           }
-          // Fallback to current month for unknown period
-          return { start: now.startOf('month'), end: now.endOf('month') };
+          return { start: now.startOf(period), end: now.endOf(period) };
         }
 
         function getPrevPeriodRange(period, specificPeriod) {
-          if (period === 'all') return null;
-          if (specificPeriod) {
-            const p = specificPeriod;
-            if (period === 'week') {
-              const r = getPeriodRange(period, specificPeriod);
-              const start = r.start.subtract(7, 'day');
-              return { start, end: start.clone().add(6, 'day') };
-            } else if (period === 'month') {
-              const d = dayjs(p + '-01').subtract(1, 'month');
-              return { start: d.startOf('month'), end: d.endOf('month') };
-            } else if (period === 'year') {
-              const d = dayjs(p + '-01-01').subtract(1, 'year');
-              return { start: d.startOf('year'), end: d.endOf('year') };
-            }
-          }
-          const now = dayjs();
-          if (period === 'week') {
-            const start = now.subtract(1, 'week').startOf('week');
-            return { start, end: start.clone().endOf('week') };
-          } else if (period === 'month') {
-            const start = now.subtract(1, 'month').startOf('month');
-            return { start, end: start.clone().endOf('month') };
-          } else if (period === 'year') {
-            const start = now.subtract(1, 'year').startOf('year');
-            return { start, end: start.clone().endOf('year') };
-          }
-          return null;
+          const { start } = getPeriodRange(period, specificPeriod);
+          return { start: start.subtract(1, period), end: start.subtract(1, 'day') };
         }
 
         function selectCategory(name) {
@@ -1025,76 +958,71 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
         }
 
         function switchTab(tab) {
+          if (tab !== 'home' && batchMode.value) exitBatchMode();
           currentTab.value = tab;
-          nextTick(() => {
-            if (tab === 'report') {
-              initReportCharts();
-            } else if (tab === 'trend') {
-              initTrendCharts();
-            }
-          });
         }
 
-        function saveExpense() {
-          if (!expenseForm.value.date || !expenseForm.value.amount || !expenseForm.value.category || !expenseForm.value.subcategory) {
-            alert('请填写完整信息');
-            return;
-          }
-          const amount = expenseForm.value.amount;
-          if (isNaN(amount) || amount <= 0) {
-            alert('金额必须大于0');
-            return;
-          }
+        function dismissNotice() {
+          clearTimeout(noticeTimer);
+          notice.value = '';
+          undo.value = null;
+        }
 
-          const subcategory = showCustomSubcategory.value && customSubcategory.value
-            ? customSubcategory.value
-            : expenseForm.value.subcategory;
+        function notify(message, error = false, restore = null) {
+          dismissNotice();
+          notice.value = message;
+          failed.value = error;
+          undo.value = restore;
+          if (!error) noticeTimer = setTimeout(dismissNotice, restore ? 8000 : 3200);
+        }
 
-          if (editingId.value) {
-            const index = expenses.value.findIndex(e => e.id === editingId.value);
-            if (index !== -1) {
-              expenses.value[index] = {
-                ...expenses.value[index],
-                ...expenseForm.value,
-                subcategory,
-                updatedAt: Date.now()
-              };
-              // Add custom subcategory to list if new (also in edit mode)
-              if (showCustomSubcategory.value && customSubcategory.value) {
-                const cat = expenseForm.value.category;
-                if (!subcategories.value[cat].includes(customSubcategory.value)) {
-                  subcategories.value[cat].push(customSubcategory.value);
-                  saveSubcategories();
-                }
-              }
-            }
-            editingId.value = null;
+        function validAmount(value) {
+          return Number.isFinite(value) && value >= 0 && Number.isSafeInteger(cents(value)) &&
+            cents(value) / 100 === value;
+        }
+
+        function validDate(value) {
+          return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+            dayjs(value).format('YYYY-MM-DD') === value;
+        }
+
+        function saveExpense(another = false) {
+          const { date, amount, category } = expenseForm.value;
+          const subcategory = showCustomSubcategory.value ? customSubcategory.value.trim() : expenseForm.value.subcategory;
+          if (!validDate(date) || !category || !subcategory) return notify('请选择日期、类别和子类别', true);
+          if (!validAmount(amount) || !amount) return notify('请输入大于 0 的金额，最多两位小数', true);
+
+          const next = [...expenses.value];
+          const now = Date.now();
+          if (editingId.value !== null) {
+            const i = next.findIndex(e => e.id === editingId.value);
+            if (i === -1) return notify('找不到原记录，请重新选择', true);
+            next[i] = { ...next[i], ...expenseForm.value, subcategory, updatedAt: now };
           } else {
-            const newExpense = {
-              id: generateId(),
-              ...expenseForm.value,
-              subcategory,
-              createdAt: Date.now(),
-              updatedAt: Date.now()
-            };
-            expenses.value.push(newExpense);
-
-            if (showCustomSubcategory.value && customSubcategory.value) {
-              const cat = expenseForm.value.category;
-              if (!subcategories.value[cat].includes(customSubcategory.value)) {
-                subcategories.value[cat].push(customSubcategory.value);
-                saveSubcategories();
-              }
-            }
+            next.push({ ...expenseForm.value, subcategory, id: generateId(), createdAt: now, updatedAt: now });
           }
-
-          saveExpenses();
-          resetForm();
-          currentTab.value = 'home';
+          if (!saveExpenses(next)) return;
+          notify(editingId.value !== null ? '已保存修改' : '已添加记录');
+          if (showCustomSubcategory.value && !addSubcategory(category, subcategory)) {
+            notify('账目已保存，子类别列表保存失败。请检查存储空间并刷新。', true);
+          }
+          if (another && editingId.value === null) {
+            expenseForm.value = { date, category, subcategory, amount: '', note: '' };
+            showCustomSubcategory.value = false;
+            customSubcategory.value = '';
+            nextTick(() => document.querySelector('#entry-amount').focus());
+          } else {
+            cancelEdit();
+          }
         }
 
+        let editSource;
         function editExpense(expense) {
           if (batchMode.value) return;
+          if (editingId.value !== null && editingId.value !== expense.id && !confirm('放弃未保存的编辑？')) return;
+          const el = document.activeElement;
+          const page = el.closest('.page');
+          editSource = { el, page, top: page?.scrollTop, tab: currentTab.value };
           editingId.value = expense.id;
           expenseForm.value = {
             date: expense.date,
@@ -1106,24 +1034,42 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           showCustomSubcategory.value = false;
           customSubcategory.value = '';
           currentTab.value = 'add';
+          nextTick(() => document.querySelector('#entry-amount').focus());
+        }
+
+        function removeExpenses(ids) {
+          const previous = expenses.value;
+          const next = previous.filter(e => !ids.has(e.id));
+          if (next.length === previous.length || !saveExpenses(next)) return false;
+          selectedExpenses.value = selectedExpenses.value.filter(id => !ids.has(id));
+          notify('已删除 ' + (previous.length - next.length) + ' 笔消费', false, previous);
+          return true;
+        }
+
+        function undoDelete() {
+          if (undo.value && saveExpenses(undo.value)) notify('已恢复删除的记录');
         }
 
         function deleteExpense(id) {
-          if (!confirm('确定删除这条记录?')) return;
-          expenses.value = expenses.value.filter(e => e.id !== id);
-          saveExpenses();
+          return confirm('确定删除这条记录？') && removeExpenses(new Set([id]));
         }
 
         function deleteCurrentExpense() {
-          if (!editingId.value) return;
-          deleteExpense(editingId.value);
-          cancelEdit();
+          if (editingId.value !== null && deleteExpense(editingId.value)) cancelEdit();
         }
 
         function cancelEdit() {
           editingId.value = null;
+          const origin = editSource;
+          editSource = null;
           resetForm();
-          currentTab.value = 'home';
+          currentTab.value = origin?.tab || 'home';
+          if (origin?.page) nextTick(() => {
+            origin.page.scrollTop = origin.top;
+            const el = origin.el.isConnected ? origin.el :
+              Array.from(origin.page.querySelectorAll('[data-entry]')).find(e => e.dataset.entry === origin.el.dataset.entry);
+            el?.focus({ preventScroll: true });
+          });
         }
 
         function resetForm() {
@@ -1155,9 +1101,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           if (!confirm(`确定删除 ${selectedExpenses.value.length} 条记录?`)) {
             return;
           }
-          expenses.value = expenses.value.filter(e => !selectedExpenses.value.includes(e.id));
-          saveExpenses();
-          exitBatchMode();
+          if (removeExpenses(selectedIds.value)) exitBatchMode();
         }
 
         function exitBatchMode() {
@@ -1202,103 +1146,123 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           filterSubcategory.value = null;
         });
 
-        watch([filterCategory, filterSubcategory], () => {
-          if (!batchMode.value) return;
-          const visibleIds = new Set(filteredRecentExpenses.value.map(e => e.id));
-          selectedExpenses.value = selectedExpenses.value.filter(id => visibleIds.has(id));
+        watch([filterCategory, filterSubcategory, query, fromDate, toDate], () => {
+          visibleCount.value = 20;
+          deselectAll();
         });
 
-        // Storage
-        function saveExpenses() {
-          localStorage.setItem('wallet_expenses', JSON.stringify(expenses.value));
-          syncToCSV();
+        // Storage. Keep the last observed value so a stale tab cannot silently replace a newer ledger.
+        function write(key, value) {
+          if (readOnly) return notify(loadWarning.value, true);
+          try {
+            if (localStorage.getItem(key) !== saved.get(key)) {
+              return notify('本地账本已在其他页面变更，请刷新后重试。', true);
+            }
+            localStorage.setItem(key, value);
+            saved.set(key, value);
+            return true;
+          } catch {
+            notify('保存失败，原数据未变。请检查浏览器存储权限和剩余空间。', true);
+          }
         }
 
-        function saveSubcategories() {
-          localStorage.setItem('wallet_subcategories', JSON.stringify(subcategories.value));
+        function saveExpenses(next, sync = true) {
+          if (!Number.isSafeInteger(sumCents(next))) return notify('金额合计超出安全范围，未写入', true);
+          if (!write('wallet_expenses', JSON.stringify(next))) return false;
+          expenses.value = next;
+          dismissNotice();
+          if (sync) syncToCSV();
+          return true;
         }
 
-        function deleteSubcategory(mainCat, sub) {
-          // Check if any expense has this subcategory
-          const hasRecords = expenses.value.some(e => e.category === mainCat && e.subcategory === sub);
-          if (hasRecords) {
-            alert(`"${sub}" 类别下有消费记录，无法删除`);
-            return;
+        function ownSubs(cat) {
+          return Object.hasOwn(subcategories.value, cat) ? subcategories.value[cat] : [];
+        }
+
+        function saveSubcategories(cat, subs) {
+          const next = { ...subcategories.value, [cat]: subs };
+          if (!write('wallet_subcategories', JSON.stringify(next))) return false;
+          subcategories.value = next;
+          return true;
+        }
+
+        function deleteSubcategory(cat, sub) {
+          if (expenses.value.some(e => e.category === cat && e.subcategory === sub)) {
+            return notify('此子类别下有消费记录，无法删除', true);
           }
-          // Remove the subcategory
-          const subs = subcategories.value[mainCat];
-          const index = subs.indexOf(sub);
-          if (index > -1) {
-            subs.splice(index, 1);
-            saveSubcategories();
-          }
+          if (!confirm('确定删除子类别“' + sub + '”？')) return;
+          if (!saveSubcategories(cat, ownSubs(cat).filter(value => value !== sub))) return;
+          const form = expenseForm.value;
+          if (form.category === cat && form.subcategory === sub) form.subcategory = '';
+          notify('已删除子类别');
+        }
+
+        function addSubcategory(cat, sub) {
+          const subs = ownSubs(cat);
+          return subs.includes(sub) || saveSubcategories(cat, [...subs, sub]);
         }
 
         function confirmAddSubcategory() {
           const sub = customSubcategory.value.trim();
-          if (!sub) return;
-          const mainCat = expenseForm.value.category;
-          if (!subcategories.value[mainCat]) {
-            subcategories.value[mainCat] = [];
-          }
-          if (!subcategories.value[mainCat].includes(sub)) {
-            subcategories.value[mainCat].push(sub);
-            saveSubcategories();
-          }
+          if (!sub || !addSubcategory(expenseForm.value.category, sub)) return;
           expenseForm.value.subcategory = sub;
           customSubcategory.value = '';
           showCustomSubcategory.value = false;
         }
 
         function saveBudget() {
-          localStorage.setItem('wallet_budget', budget.value.toString());
+          if (budget.value === '') budget.value = 0;
+          if (!validAmount(budget.value)) {
+            notify('预算需为非负金额，最多两位小数', true);
+          } else if (write('wallet_budget', String(budget.value))) {
+            return notify('月预算已保存');
+          }
+          budget.value = Number(saved.get('wallet_budget')) || 0;
         }
 
         function loadData() {
           try {
-            const savedExpenses = localStorage.getItem('wallet_expenses');
-            if (savedExpenses) {
-              expenses.value = JSON.parse(savedExpenses);
+            for (const key of ['wallet_expenses', 'wallet_subcategories', 'wallet_budget']) {
+              saved.set(key, localStorage.getItem(key));
             }
-
-            const savedSubcategories = localStorage.getItem('wallet_subcategories');
-            if (savedSubcategories) {
-              subcategories.value = JSON.parse(savedSubcategories);
+            const rows = JSON.parse(saved.get('wallet_expenses') ?? '[]');
+            const ids = new Set(), dates = new Set();
+            if (!Array.isArray(rows)) throw Error();
+            for (const e of rows) {
+              if ((!e.id && e.id !== 0) || !['string', 'number'].includes(typeof e.id) || ids.has(String(e.id)) ||
+                  !Number.isFinite(e.amount) || typeof e.category !== 'string' ||
+                  (e.subcategory != null && typeof e.subcategory !== 'string') ||
+                  (e.note != null && typeof e.note !== 'string') || (!dates.has(e.date) && !validDate(e.date))) throw Error();
+              ids.add(String(e.id));
+              dates.add(e.date);
             }
-          } catch (e) {
-            console.error('loadData error:', e);
-            expenses.value = [];
-            subcategories.value = { ...DEFAULT_SUBCATEGORIES };
-          }
-
-          const savedBudget = localStorage.getItem('wallet_budget');
-          if (savedBudget) {
-            budget.value = parseFloat(savedBudget) || 0;
+            if (!Number.isSafeInteger(sumCents(rows))) throw Error();
+            expenses.value = rows;
+            const subs = JSON.parse(saved.get('wallet_subcategories') ?? '{}');
+            if (!subs || typeof subs !== 'object' || Array.isArray(subs) ||
+                Object.values(subs).some(list => !Array.isArray(list) || list.some(s => typeof s !== 'string'))) throw Error();
+            subcategories.value = { ...DEFAULT_SUBCATEGORIES, ...subs };
+            const amount = Number(saved.get('wallet_budget'));
+            if (!Number.isFinite(amount)) throw Error();
+            budget.value = amount;
+          } catch {
+            readOnly = true;
+            loadWarning.value = '本地存储不可用或数据异常。当前只读，原始数据未改写。请先备份并检查。';
           }
           loaded.value = true;
         }
 
         // CSV
-                // Shared CSV content builder
+        const csvColumns = ['id', 'amount', 'category', 'subcategory', 'date', 'note', 'createdAt', 'updatedAt'];
+        const fileLimit = 50 * 1024 * 1024;
+        const quoteCell = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
         function buildCSVContent() {
-          const headers = ['id', 'amount', 'category', 'subcategory', 'date', 'note', 'createdAt', 'updatedAt'];
-          const numericIndexes = new Set([1, 6, 7]); // amount, createdAt, updatedAt
-          const rows = expenses.value.map(e => [
-            e.id,
-            e.amount,
-            e.category,
-            e.subcategory,
-            e.date,
-            e.note || '',
-            e.createdAt,
-            e.updatedAt
-          ]);
-          return '\uFEFF' + [headers, ...rows]
-            .map(row => row.map((cell, i) => numericIndexes.has(i)
-              ? cell
-              : `"${String(cell == null ? '' : cell).replace(/"/g, '""')}"`
-            ).join(','))
-            .join('\r\n');
+          const rows = [csvColumns.map((name, i) => i === 1 || i > 5 ? name : quoteCell(name)).join(',')];
+          for (const e of expenses.value) {
+            rows.push([quoteCell(e.id), e.amount, quoteCell(e.category), quoteCell(e.subcategory),
+              quoteCell(e.date), quoteCell(e.note), e.createdAt, e.updatedAt].join(','));
+          }
+          return '\uFEFF' + rows.join('\r\n');
         }
 
         function exportToCSV() {
@@ -1312,92 +1276,94 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           URL.revokeObjectURL(url);
         }
 
-        // Proper CSV line parser (handles quoted fields with embedded commas)
-        function parseCSVLine(line) {
-          const fields = [];
-          let current = '';
-          let inQuotes = false;
-          for (let i = 0; i < line.length; i++) {
-            const ch = line[i];
-            if (inQuotes) {
-              if (ch === '"') {
-                if (i + 1 < line.length && line[i + 1] === '"') {
-                  current += '"';
-                  i++;
-                } else {
-                  inQuotes = false;
-                }
-              } else {
-                current += ch;
+        // Read complete CSV records, including escaped quotes and line breaks in remarks.
+        function* readRows(text) {
+          let row = [], field = '', quoted = false, closed = false;
+          for (let i = text.charCodeAt(0) === 0xfeff ? 1 : 0; i <= text.length; i++) {
+            const c = i === text.length ? '\n' : text[i];
+            if (quoted) {
+              if (c !== '"') field += c;
+              else if (text[i + 1] === '"') { field += '"'; i++; }
+              else { quoted = false; closed = true; }
+            } else if (c === ',' || c === '\n' || c === '\r') {
+              row.push(field);
+              field = '';
+              closed = false;
+              if (c !== ',') {
+                if (row.length > 1 || row[0].trim()) yield row;
+                row = [];
               }
-            } else {
-              if (ch === '"') {
-                inQuotes = true;
-              } else if (ch === ',') {
-                fields.push(current);
-                current = '';
-              } else {
-                current += ch;
-              }
-            }
+            } else if (closed || (c === '"' && field)) {
+              throw Error('CSV 引号格式错误');
+            } else if (c === '"') quoted = true;
+            else field += c;
           }
-          fields.push(current);
-          return fields;
+          if (quoted) throw Error('CSV 引号未闭合');
         }
 
-// Shared CSV parser: parse lines, deduplicate, merge into expenses
-        function parseCSVDataAndMerge(lines) {
-          if (lines.length > 0) lines[0] = lines[0].replace(/^﻿/, '');
-          const existingIds = new Set(expenses.value.map(exp => exp.id));
-          const dataLines = lines.slice(1);
-          const newExpenses = [];
-          let duplicateCount = 0;
-          const now = Date.now();
+        function readTimestamp(value) {
+          if (!value) return undefined;
+          const n = /^\d+$/.test(value) ? Number(value) :
+            /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/i.test(value) &&
+              validDate(value.slice(0, 10)) ? Date.parse(value) : NaN;
+          if (!Number.isSafeInteger(n) || n < 0 || n > 8640000000000000) throw Error('CSV 时间戳异常');
+          return n;
+        }
 
-          for (const line of dataLines) {
-            const fields = parseCSVLine(line);
-            if (fields.length < 6) continue;
-
-            const [id, amount, category, subcategory, date, note, createdAt, updatedAt] = fields;
-            if (!amount || !category || !date) continue;
-            if (!dayjs(date).isValid()) continue;
-
-            if (id && existingIds.has(id)) {
-              duplicateCount++;
+        // Validate the whole batch first. IDs are checked against both existing and newly read rows.
+        function parseCSV(text) {
+          const rows = readRows(text);
+          const header = rows.next().value;
+          if (!header || header.length < 6 || header.length > csvColumns.length ||
+              header.some((s, i) => s.trim() !== csvColumns[i])) throw Error('请选择 Wallet 导出的 CSV 文件');
+          const known = new Map(expenses.value.map(e => [String(e.id), e]));
+          const additions = [];
+          let duplicates = 0, conflicts = 0, index = 1;
+          for (const fields of rows) {
+            index++;
+            const [rawId, value, category, subcategory, date, note, createdAt, updatedAt] = fields;
+            const amount = Number(value);
+            const created = readTimestamp(createdAt), updated = readTimestamp(updatedAt);
+            if (fields.length < 6 || fields.length > csvColumns.length || !category.trim() ||
+                !validDate(date) || !/^\d+(?:\.\d+)?$/.test(value.trim()) || !validAmount(amount)) {
+              throw Error('CSV 第 ' + index + ' 条记录的字段、金额或日期异常');
+            }
+            const id = rawId || generateId();
+            const prev = known.get(id);
+            if (prev) {
+              if (prev.amount !== amount || prev.category !== category || (prev.subcategory || '') !== subcategory ||
+                  prev.date !== date || (prev.note || '') !== note) conflicts++;
+              else duplicates++;
               continue;
             }
-
-            newExpenses.push({
-              id: id || generateId(),
-              amount: parseFloat(amount) || 0,
-              category,
-              subcategory: subcategory || '',
-              date,
-              note: note || '',
-              createdAt: parseInt(createdAt) || now,
-              updatedAt: parseInt(updatedAt) || now
-            });
+            const entry = { id, amount, category, subcategory, date, note,
+              createdAt: created, updatedAt: updated };
+            additions.push(entry);
+            known.set(id, entry);
           }
-
-          if (newExpenses.length > 0) {
-            expenses.value = [...expenses.value, ...newExpenses];
-            saveExpenses();
-          }
-
-          return { total: dataLines.length, duplicateCount, successCount: newExpenses.length };
+          if (conflicts) throw Error('存在 ' + conflicts + ' 条 ID 相同但内容不同的记录，请核对后重试');
+          return { additions, duplicates };
         }
 
-        function importFromCSV(file) {
-          const reader = new FileReader();
-          reader.onload = (e) => {
-            const text = e.target.result.replace(/^﻿/, '');
-            const lines = text.split(/\r?\n/).filter(line => line.trim());
-            if (lines.length < 2) return;
-
-            const result = parseCSVDataAndMerge(lines);
-            alert(`共${result.total}条记录，重复${result.duplicateCount}条，成功导入${result.successCount}条`);
-          };
-          reader.readAsText(file);
+        async function importFile(file, handle = null) {
+          if (file.size > fileLimit) return notify('请选择不超过 50 MB 的 CSV 文件', true);
+          if (readOnly) return notify(loadWarning.value, true);
+          try {
+            const text = await file.text();
+            if (text.includes('\uFFFD')) throw Error('请使用 UTF-8 编码的文件');
+            const { additions, duplicates } = handle && !text.trim() ?
+              { additions: [], duplicates: 0 } : parseCSV(text);
+            if (handle && !confirm('连接该 CSV 后，今后保存时将用合并后的本地账本覆盖此文件。继续？')) return;
+            if (additions.length && !saveExpenses(expenses.value.concat(additions), !handle && !!csvFileHandle)) return;
+            if (handle) {
+              csvFileHandle = handle;
+              fileVersion = file.lastModified;
+              csvConnected.value = true;
+            }
+            notify((handle ? '已连接。' : '') + '导入 ' + additions.length + ' 笔，跳过重复 ' + duplicates + ' 笔');
+          } catch (err) {
+            notify('导入失败，未写入。' + err.message, true);
+          }
         }
 
         function manualExport() {
@@ -1406,203 +1372,136 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
 
         function handleFileImport(e) {
           const file = e.target.files[0];
-          if (!file) return;
-          if (file.size > 50 * 1024 * 1024) {
-            alert('文件过大，请选择小于50MB的CSV文件');
-            e.target.value = '';
-            return;
-          }
-          importFromCSV(file);
-          // Reset so importing the same file again still fires @change
           e.target.value = '';
+          if (file) importFile(file);
         }
 
-        function syncToCSV() {
-          if (!('showSaveFilePicker' in window)) return;
-          if (csvFileHandle) {
-            writeCSVFile(csvFileHandle);
-          } else {
-            // First time: ask user to pick a save location
-            requestCSVHandle();
-          }
-        }
-
-        async function requestCSVHandle() {
+        let askedForFile = false, writing = false, fileVersion;
+        async function syncToCSV() {
+          if (writing || (!csvFileHandle && (askedForFile || !window.showSaveFilePicker))) return;
+          writing = true;
           try {
-            csvFileHandle = await window.showSaveFilePicker({
-              types: [{ description: 'CSV 文件', accept: { 'text/csv': ['.csv'] } }],
-              suggestedName: `expenses_${dayjs().format('YYYY-MM-DD')}.csv`
-            });
-            await writeCSVFile(csvFileHandle);
-          } catch (err) {
-            if (err.name !== 'AbortError') {
-              console.error('CSV handle request error:', err);
+            if (!csvFileHandle) {
+              askedForFile = true;
+              csvFileHandle = await window.showSaveFilePicker({
+                types: [{ description: 'CSV 文件', accept: { 'text/csv': ['.csv'] } }],
+                suggestedName: 'expenses_' + today.value + '.csv'
+              });
+              const file = await csvFileHandle.getFile();
+              if (file.size && !confirm('目标已有内容，确定用当前账本覆盖？需要合并请取消后选择“连接CSV”。')) {
+                csvFileHandle = null;
+                return;
+              }
+              fileVersion = file.lastModified;
             }
-          }
-        }
-
-        async function writeCSVFile(handle) {
-          try {
-            const writable = await handle.createWritable();
-            const csvContent = buildCSVContent();
-            await writable.write(csvContent);
-            await writable.close();
-            csvConnected.value = true;
+            // Serialise writes, folding changes made during the write into the next snapshot.
+            let snapshot;
+            do {
+              const file = await csvFileHandle.getFile();
+              if (file.lastModified !== fileVersion) throw Error('文件已被其他程序修改');
+              const writable = await csvFileHandle.createWritable();
+              snapshot = expenses.value;
+              try {
+                await writable.write(buildCSVContent());
+                await writable.close();
+              } catch (err) {
+                await writable.abort().catch(() => {});
+                throw err;
+              }
+              fileVersion = (await csvFileHandle.getFile()).lastModified;
+              csvConnected.value = true;
+            } while (snapshot !== expenses.value);
           } catch (err) {
-            console.error('CSV write error:', err);
-            csvConnected.value = false;
+            if (csvFileHandle || err.name !== 'AbortError') {
+              notify('本地账本已保存，但 CSV 未同步。请检查文件并重新连接。', true);
+            }
             csvFileHandle = null;
+            csvConnected.value = false;
+          } finally {
+            writing = false;
           }
         }
 
         async function connectCSV() {
-          if (!('showOpenFilePicker' in window)) {
-            alert('当前浏览器不支持 File System Access API，请使用 Chrome 或 Edge');
-            return;
-          }
+          if (writing || csvFileHandle) return;
+          if (!window.showOpenFilePicker) return notify('请使用 Chrome 或 Edge 连接 CSV', true);
+          writing = true;
           try {
             const [handle] = await window.showOpenFilePicker({
               types: [{ description: 'CSV 文件', accept: { 'text/csv': ['.csv'] } }]
             });
-            csvFileHandle = handle;
-            const file = await handle.getFile();
-            const text = await file.text();
-            // Parse existing data from file
-            const lines = text.split(/\r?\n/).filter(line => line.trim());
-            if (lines.length > 1) {
-              const result = importFromCSVText(lines);
-              if (result.successCount > 0) {
-                alert(`成功导入 ${result.successCount} 条记录`);
-              } else if (result.duplicateCount > 0) {
-                alert(`所有 ${result.total} 条记录均为重复，已跳过`);
-              }
-            }
-            csvConnected.value = true;
+            await importFile(await handle.getFile(), handle);
           } catch (err) {
-            if (err.name !== 'AbortError') {
-              console.error('CSV connect error:', err);
-            }
+            if (err.name !== 'AbortError') notify('连接失败，请检查文件读取权限', true);
+          } finally {
+            writing = false;
           }
-        }
-
-        // Import from already-read CSV text lines
-        function importFromCSVText(lines) {
-          return parseCSVDataAndMerge(lines);
         }
 
         // Chart helpers
-        function getAllTimeChartData() {
-          if (expenses.value.length === 0) {
-            return { labels: [], datasets: [] };
-          }
-
-          const sorted = [...expenses.value].sort((a, b) => new Date(a.date) - new Date(b.date));
-          const firstDate = dayjs(sorted[0].date);
-          const lastDate = dayjs(sorted[sorted.length - 1].date);
-
-          const isDrilldown = reportCategory.value !== TOTAL_KEY;
-          const targetCategory = reportCategory.value;
-          const subCats = isDrilldown ? (subcategories.value[targetCategory] || []) : [];
-          const displayItems = isDrilldown
-            ? subCats.map((sub, idx) => ({ name: sub, color: SUBCATEGORY_COLORS[idx % SUBCATEGORY_COLORS.length] }))
-            : categories.map(c => ({ name: c.name, color: c.color }));
-
-          const isMonth = reportGranularity.value === 'month';
-          const fmt = isMonth ? 'YYYY-MM' : 'YYYY';
-          const unit = isMonth ? 'month' : 'year';
-
-          const labels = [];
-          const dataMap = {};
-          let current = isMonth ? firstDate.startOf('month') : firstDate.startOf('year');
-
-          while (current.isBefore(lastDate) || current.isSame(lastDate)) {
-            const key = current.format(fmt);
-            labels.push(key);
-            displayItems.forEach(item => {
-              if (!dataMap[item.name]) dataMap[item.name] = [];
-            });
-            current = current.add(1, unit);
-          }
-
-          sorted.forEach(e => {
-            const key = dayjs(e.date).format(fmt);
-            const idx = labels.indexOf(key);
-            if (idx !== -1) {
-              displayItems.forEach(item => {
-                if (isDrilldown) {
-                  if (e.category === targetCategory && e.subcategory === item.name) {
-                    dataMap[item.name][idx] = (dataMap[item.name][idx] || 0) + e.amount;
-                  }
-                } else if (e.category === item.name) {
-                  dataMap[item.name][idx] = (dataMap[item.name][idx] || 0) + e.amount;
-                }
-              });
-            }
-          });
-
-          return {
-            labels,
-            datasets: displayItems.map(item => ({
-              name: item.name,
-              data: dataMap[item.name] || [],
-              itemStyle: { color: item.color }
-            }))
-          };
+        function groupName(row, drill) {
+          return drill ? row.subcategory || '未分类' : row.category;
         }
 
-        function getFilteredExpensesByPeriod() {
-          if (reportPeriod.value === 'all') {
-            return expenses.value;
+        function groupExpenses(rows, drill = false) {
+          const totals = new Map();
+          for (const e of rows) {
+            const key = groupName(e, drill);
+            totals.set(key, (totals.get(key) || 0) + cents(e.amount));
           }
-          const { start, end } = getPeriodRange(reportPeriod.value, reportSpecificPeriod.value);
-          const s = start.format('YYYY-MM-DD');
-          const e = end.format('YYYY-MM-DD');
-          return expenses.value.filter(exp => exp.date >= s && exp.date <= e);
+          // Reserve the built-in colours for their categories, including when importing new names.
+          const palette = drill ? SUBCATEGORY_COLORS :
+            SUBCATEGORY_COLORS.filter(color => !categories.some(cat => cat.color === color));
+          let index = 0;
+          return [...totals].sort((a, b) => b[1] - a[1]).map(([name, total]) => ({
+            name, value: total / 100,
+            itemStyle: { color: !drill && CATEGORY_CONFIG[name]?.color || palette[index++ % palette.length] }
+          }));
         }
 
-        function getCategoryPieData(filteredExpenses) {
-          if (!filteredExpenses || filteredExpenses.length === 0) {
-            return [];
+        function barData() {
+          const period = reportPeriod.value, all = period === 'all';
+          const unit = all ? reportGranularity.value : period === 'year' ? 'month' : 'day';
+          const { start, end } = all ?
+            { start: dayjs(ordered.value.at(-1).date), end: dayjs(ordered.value[0].date) } :
+            getPeriodRange(period, reportSpecificPeriod.value);
+          const format = { day: 'YYYY-MM-DD', month: 'YYYY-MM', year: 'YYYY' }[unit];
+          const labels = [], indices = new Map();
+          for (let d = start.startOf(unit); d.valueOf() <= end.valueOf(); d = d.add(1, unit)) {
+            const key = d.format(format);
+            indices.set(key, labels.length);
+            labels.push(all ? key : unit === 'day' ? key.slice(5).replace('-', '/') : key.replace('-', '/'));
           }
-
-          const targetExpenses = reportCategory.value === TOTAL_KEY
-            ? filteredExpenses
-            : filteredExpenses.filter(e => e.category === reportCategory.value);
-
-          const data = {};
-
-          targetExpenses.forEach(e => {
-            const key = reportCategory.value === TOTAL_KEY ? e.category : e.subcategory;
-            data[key] = (data[key] || 0) + e.amount;
-          });
-
-          const entries = Object.entries(data).filter(([_, v]) => v > 0);
-
-          if (reportCategory.value === TOTAL_KEY) {
-            return entries.map(([name, value]) => ({
-              name,
-              value,
-              itemStyle: { color: CATEGORY_CONFIG[name]?.color || '#6b7280' }
-            }));
-          } else {
-            // Drill-down mode: use subcategory colors
-            return entries.map(([name, value], idx) => ({
-              name,
-              value,
-              itemStyle: { color: SUBCATEGORY_COLORS[idx % SUBCATEGORY_COLORS.length] }
-            }));
+          const datasets = reportGroups.value.map(({ name, itemStyle }) =>
+            ({ name, itemStyle, data: Array(labels.length).fill(0) }));
+          const series = new Map(datasets.map(ds => [ds.name, ds.data]));
+          const drill = reportCategory.value !== TOTAL_KEY;
+          for (const e of reportRows.value) {
+            const i = indices.get(e.date.slice(0, format.length));
+            series.get(groupName(e, drill))[i] += cents(e.amount);
           }
+          for (const ds of datasets) ds.data = ds.data.map(v => v / 100);
+          return { labels, datasets };
         }
 
-        function initBarChart(chartData, xAxisLabels, catNames) {
+        const motion = () => !matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const chartLegend = () => ({
+          type: 'scroll', bottom: 0, pageIconColor: '#93c5fd', pageTextStyle: { color: '#cbd5e1' },
+          textStyle: { color: '#cbd5e1', width: 108, overflow: 'truncate' }
+        });
+
+        function initBarChart({ labels, datasets }) {
           if (!barChart.value) return;
 
           if (!barChartInstance) {
-            try { barChartInstance = echarts.init(barChart.value); } catch (e) { return; }
+            barChartInstance = echarts.init(barChart.value);
           }
 
           const option = {
+            animation: motion(),
             tooltip: {
+              confine: true, enterable: true,
+              extraCssText: 'max-height:150px;max-width:88%;overflow:auto;white-space:normal;overflow-wrap:anywhere;',
               trigger: 'axis',
               axisPointer: { type: 'shadow' },
               formatter: function(params) {
@@ -1614,7 +1513,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
                 const label = escapeHtml(params[0].axisValue || params[0].name || '');
 
                 // Build items from params directly
-                const items = params.filter(p => p.seriesName !== '总量');
+                const items = params;
                 let total = 0;
                 items.forEach(p => {
                   total += (p.value || 0);
@@ -1629,17 +1528,13 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
                   if (p.value > 0) {
                     const pct = total > 0 ? ((p.value / total) * 100).toFixed(1) : 0;
                     const colorHex = typeof p.color === 'string' ? p.color : (p.color && p.color.color) || '#6b7280';
-                    html += `<div style="color:${colorHex}">● ${escapeHtml(p.seriesName)}: ¥${(p.value || 0).toFixed(2)} (${pct}%)</div>`;
+                    html += `<div><span style="color:${colorHex}">●</span> ${escapeHtml(p.seriesName)}: ¥${(p.value || 0).toFixed(2)} (${pct}%)</div>`;
                   }
                 });
                 return html;
               }
             },
-            legend: {
-              data: catNames,
-              textStyle: { color: '#94a3b8' },
-              bottom: 0
-            },
+            legend: chartLegend(),
             grid: {
               left: '3%',
               right: '4%',
@@ -1649,7 +1544,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
             },
             xAxis: {
               type: 'category',
-              data: xAxisLabels,
+              data: labels,
               axisLabel: { color: '#94a3b8', rotate: reportPeriod.value === 'year' ? 0 : 45 },
               axisLine: { lineStyle: { color: '#475569' } }
             },
@@ -1659,7 +1554,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
               axisLine: { lineStyle: { color: '#475569' } },
               splitLine: { lineStyle: { color: '#334155' } }
             },
-            series: chartData.datasets.map(ds => ({
+            series: datasets.map(ds => ({
               name: ds.name,
               type: 'bar',
               stack: 'total',
@@ -1670,30 +1565,22 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           };
 
           barChartInstance.setOption(option, { notMerge: true });
-          nextTick(() => {
-            if (barChartInstance && barChart.value) {
-              barChartInstance.resize();
-            }
-          });
         }
 
         // Shared pie chart option factory (donut style)
         function createPieChartOption(pieData) {
           return {
+            animation: motion(),
             tooltip: {
-              trigger: 'item',
-              formatter: '{b}: ¥{c} ({d}%)'
+              confine: true, trigger: 'item',
+              extraCssText: 'max-width:88%;white-space:normal;overflow-wrap:anywhere;',
+              formatter: p => escapeHtml(p.name) + ' · ' + formatAmount(p.value) + ' (' + p.percent + '%)'
             },
-            legend: {
-              orient: 'vertical',
-              right: 10,
-              top: 'center',
-              textStyle: { color: '#94a3b8' }
-            },
+            legend: chartLegend(),
             series: [{
               type: 'pie',
               radius: ['40%', '70%'],
-              center: ['35%', '50%'],
+              center: ['50%', '44%'],
               avoidLabelOverlap: false,
               itemStyle: {
                 borderRadius: 4,
@@ -1702,7 +1589,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
               },
               label: { show: false },
               emphasis: {
-                label: { show: true, fontSize: 14, fontWeight: 'bold' }
+                scaleSize: 5
               },
               data: pieData
             }]
@@ -1713,7 +1600,7 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           if (!pieChart.value) return;
 
           if (!pieChartInstance) {
-            try { pieChartInstance = echarts.init(pieChart.value); } catch (e) { return; }
+            pieChartInstance = echarts.init(pieChart.value);
           }
 
           pieChartInstance.setOption(createPieChartOption(pieData), { notMerge: true });
@@ -1721,177 +1608,40 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           // Click handler for drill-down (only when at 总消费 level)
           pieChartInstance.off('click');
           if (reportCategory.value === TOTAL_KEY) {
-            pieChartInstance.on('click', function(params) {
-              const categoryName = params.name;
-              // Only drill down if category has subcategories
-              const subs = subcategories.value[categoryName];
-              if (subs && subs.length > 0) {
-                reportCategory.value = categoryName;
-              }
-            });
+            pieChartInstance.on('click', params => { reportCategory.value = params.name; });
           }
-        }
-
-        function initReportCharts() {
-          // Dispose unused chart instance when switching types
-          if (reportChartType.value === 'bar') {
-            if (pieChartInstance) { pieChartInstance.dispose(); pieChartInstance = null; }
-          } else {
-            if (barChartInstance) { barChartInstance.dispose(); barChartInstance = null; }
-          }
-
-          if (reportChartType.value === 'bar') {
-            // Lazy: only compute bar chart data
-            let chartData, xAxisLabels, catNames;
-            if (reportPeriod.value === 'week') {
-              chartData = getChartDataForPeriod('week');
-              xAxisLabels = chartData.labels.map(l => dayjs(l).format('MM/DD'));
-            } else if (reportPeriod.value === 'month') {
-              chartData = getChartDataForPeriod('month');
-              xAxisLabels = chartData.labels.map(l => dayjs(l).format('MM/DD'));
-            } else if (reportPeriod.value === 'year') {
-              chartData = getChartDataForPeriod('year');
-              xAxisLabels = chartData.labels.map(l => dayjs(l).format('YYYY/MM'));
-            } else {
-              chartData = allChartData.value;
-              xAxisLabels = chartData.labels;
-            }
-            catNames = chartData.datasets.map(ds => ds.name);
-            initBarChart(chartData, xAxisLabels, catNames);
-          } else {
-            // Lazy: only compute pie data
-            const pieData = getCategoryPieData(getFilteredExpensesByPeriod());
-            initPieChart(pieData);
-          }
-        }
-
-        // Get chart data for a specific period (supports reportSpecificPeriod)
-        function getChartDataForPeriod(period) {
-          let format;
-
-          if (period === 'year') {
-            format = 'YYYY-MM';
-          } else {
-            format = 'YYYY-MM-DD';
-          }
-
-          const { start, end } = getPeriodRange(period, reportSpecificPeriod.value);
-
-          const labels = [];
-          const dataMap = {};
-
-          // Determine if we're in drill-down mode
-          const isDrilldown = reportCategory.value !== TOTAL_KEY;
-          const targetCategory = reportCategory.value;
-          const subCats = isDrilldown ? (subcategories.value[targetCategory] || []) : [];
-          const displayItems = isDrilldown
-            ? subCats.map((sub, idx) => ({ name: sub, color: SUBCATEGORY_COLORS[idx % SUBCATEGORY_COLORS.length] }))
-            : categories.map(c => ({ name: c.name, color: c.color }));
-
-          // Initialize labels and data
-          let current = start.clone();
-          while (current.isBefore(end) || current.isSame(end)) {
-            const key = current.format(format);
-            labels.push(key);
-            displayItems.forEach(item => {
-              if (!dataMap[item.name]) dataMap[item.name] = [];
-            });
-            current = period === 'year' ? current.add(1, 'month') : current.add(1, 'day');
-          }
-
-          // Fill data
-          const filtered = expenses.value.filter(e => {
-            const d = dayjs(e.date);
-            return d.isSameOrAfter(start) && d.isSameOrBefore(end);
-          });
-
-          labels.forEach(label => {
-            const dayExpenses = filtered.filter(e => {
-              const d = dayjs(e.date);
-              if (period === 'year') {
-                return d.format('YYYY-MM') === label;
-              }
-              return d.format('YYYY-MM-DD') === label;
-            });
-
-            displayItems.forEach(item => {
-              const total = dayExpenses
-                .filter(e => {
-                  if (isDrilldown) {
-                    return e.category === targetCategory && e.subcategory === item.name;
-                  }
-                  return e.category === item.name;
-                })
-                .reduce((sum, e) => sum + e.amount, 0);
-              dataMap[item.name].push(total);
-            });
-          });
-
-          return {
-            labels,
-            datasets: displayItems.map(item => ({
-              name: item.name,
-              data: dataMap[item.name] || [],
-              itemStyle: { color: item.color }
-            }))
-          };
-        }
-
-        function initTrendCharts() {
-          initTrendLineChart();
-          initCategoryRingChart();
         }
 
         function initTrendLineChart() {
           if (!trendChart.value) return;
 
           if (!trendChartInstance) {
-            try { trendChartInstance = echarts.init(trendChart.value); } catch (e) { return; }
+            trendChartInstance = echarts.init(trendChart.value);
           }
 
-          let labels = [];
-          let data = [];
-
-          if (trendGranularity.value === 'week') {
-            // Last 8 weeks
-            for (let i = 7; i >= 0; i--) {
-              const start = dayjs().subtract(i, 'week').startOf('week');
-              const end = dayjs().subtract(i, 'week').endOf('week');
-              labels.push(start.format('MM/DD'));
-              const total = expenses.value
-                .filter(e => {
-                  const d = dayjs(e.date);
-                  return d.isSameOrAfter(start) && d.isSameOrBefore(end);
-                })
-                .reduce((sum, e) => sum + e.amount, 0);
-              data.push(total);
-            }
-          } else if (trendGranularity.value === 'month') {
-            // Last 12 months
-            for (let i = 11; i >= 0; i--) {
-              const d = dayjs().subtract(i, 'month');
-              labels.push(d.format('YYYY/MM'));
-              const total = expenses.value
-                .filter(e => dayjs(e.date).format('YYYY-MM') === d.format('YYYY-MM'))
-                .reduce((sum, e) => sum + e.amount, 0);
-              data.push(total);
-            }
-          } else {
-            // Last 5 years
-            const currentYear = dayjs().year();
-            for (let y = currentYear - 4; y <= currentYear; y++) {
-              labels.push(y.toString());
-              const total = expenses.value
-                .filter(e => dayjs(e.date).year() === y)
-                .reduce((sum, e) => sum + e.amount, 0);
-              data.push(total);
+          const unit = trendGranularity.value;
+          const count = { week: 8, month: 12, year: 5 }[unit];
+          const { start } = getPeriodRange(unit);
+          const labels = [], indices = new Map();
+          const values = Array(count).fill(0);
+          const length = { week: 10, month: 7, year: 4 }[unit];
+          for (let i = 0; i < count; i++) {
+            const d = start.subtract(count - 1 - i, unit);
+            labels.push(d.format({ week: 'MM/DD', month: 'YYYY/MM', year: 'YYYY' }[unit]));
+            for (let j = 0; j < (unit === 'week' ? 7 : 1); j++) {
+              indices.set(d.add(j, 'day').format('YYYY-MM-DD').slice(0, length), i);
             }
           }
-
+          for (const e of expenses.value) {
+            const i = indices.get(e.date.slice(0, length));
+            if (i !== undefined) values[i] += cents(e.amount);
+          }
+          const data = values.map(v => v / 100);
           const option = {
+            animation: motion(),
             tooltip: {
-              trigger: 'axis',
-              formatter: '{b}: ¥{c}'
+              trigger: 'axis', confine: true,
+              formatter: params => params[0].axisValue + ' · ' + formatAmount(params[0].value)
             },
             grid: {
               left: '3%',
@@ -1934,61 +1684,70 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           if (!categoryChart.value) return;
 
           if (!categoryChartInstance) {
-            try { categoryChartInstance = echarts.init(categoryChart.value); } catch (e) { return; }
+            categoryChartInstance = echarts.init(categoryChart.value);
           }
 
-          const yearStart = dayjs().startOf('year').format('YYYY-MM-DD');
-          const yearEnd = dayjs().endOf('year').format('YYYY-MM-DD');
-
-          const yearExpenses = expenses.value.filter(e => e.date >= yearStart && e.date <= yearEnd);
-          const data = {};
-
-          yearExpenses.forEach(e => {
-            data[e.category] = (data[e.category] || 0) + e.amount;
-          });
-
-          const pieData = Object.entries(data)
-            .filter(([_, v]) => v > 0)
-            .map(([name, value]) => ({
-              name,
-              value,
-              itemStyle: { color: CATEGORY_CONFIG[name]?.color || '#6b7280' }
-            }));
-
-          categoryChartInstance.setOption(createPieChartOption(pieData));
+          const year = today.value.slice(0, 4);
+          const rows = expenses.value.filter(e => e.date.startsWith(year));
+          categoryChartInstance.setOption(createPieChartOption(groupExpenses(rows)), { notMerge: true });
         }
 
-        // Watchers
-        watch(reportPeriod, () => {
-          // Reset specific period when changing report type
-          reportSpecificPeriod.value = '';
-        });
+        // Invalidate synchronously, then draw once after Vue has revealed the active chart.
+        let reportDirty = true, trendDirty = true, ringDirty = true;
+        const reportInputs = [reportPeriod, reportChartType, reportCategory, reportGranularity, reportSpecificPeriod];
+        watch(reportPeriod, () => { reportSpecificPeriod.value = ''; });
+        watch([reportPeriod, reportSpecificPeriod, reportCategory], () => { expanded.value = null; });
+        watch(reportInputs, () => { reportDirty = true; }, { flush: 'sync' });
+        watch(trendGranularity, () => { trendDirty = true; }, { flush: 'sync' });
+        watch([expenses, today], () => { reportDirty = trendDirty = ringDirty = true; }, { flush: 'sync' });
 
-        watch([reportPeriod, reportChartType, reportCategory, reportGranularity, reportSpecificPeriod], () => {
-          if (currentTab.value === 'report') {
-            nextTick(() => initReportCharts());
+        function renderActiveCharts() {
+          if (document.hidden) return;
+          if (currentTab.value === 'report' && reportDirty && reportRows.value.length) {
+            if (reportChartType.value === 'bar') initBarChart(barData());
+            else initPieChart(reportGroups.value);
+            reportDirty = false;
+          } else if (currentTab.value === 'trend') {
+            if (trendDirty && expenses.value.length) initTrendLineChart();
+            if (ringDirty && yearTotal.value) initCategoryRingChart();
+            trendDirty = ringDirty = false;
+          }
+        }
+        watch([currentTab, ...reportInputs, trendGranularity, expenses, today], renderActiveCharts, { flush: 'post' });
+
+        function refreshDate() {
+          clearTimeout(dayTimer);
+          if (document.hidden) return;
+          const now = dayjs();
+          const form = expenseForm.value;
+          if (editingId.value === null && !form.amount && !form.category && !form.note && form.date === today.value) {
+            form.date = now.format('YYYY-MM-DD');
+          }
+          today.value = now.format('YYYY-MM-DD');
+          dayTimer = setTimeout(refreshDate, now.endOf('day').diff(now) + 100);
+          nextTick(renderActiveCharts);
+        }
+
+        const resize = new ResizeObserver(entries => {
+          for (const { target, contentRect } of entries) {
+            if (!contentRect.width || !contentRect.height) continue;
+            const chart = echarts.getInstanceByDom(target);
+            if (chart && (chart.getWidth() !== target.clientWidth || chart.getHeight() !== target.clientHeight)) chart.resize();
           }
         });
 
-        watch(trendGranularity, () => {
-          if (currentTab.value === 'trend') {
-            nextTick(() => initTrendLineChart());
-          }
-        });
-
-        // Update category ring chart when expenses change
-        watch(expenses, () => {
-          if (currentTab.value === 'trend') {
-            nextTick(() => initCategoryRingChart());
-          }
-        }, { deep: true });
-
-        // Lifecycle
         onMounted(() => {
           loadData();
+          refreshDate();
+          document.addEventListener('visibilitychange', refreshDate);
+          for (const el of [barChart, pieChart, trendChart, categoryChart]) resize.observe(el.value);
         });
 
         onUnmounted(() => {
+          resize.disconnect();
+          clearTimeout(noticeTimer);
+          clearTimeout(dayTimer);
+          document.removeEventListener('visibilitychange', refreshDate);
           [barChartInstance, pieChartInstance, trendChartInstance, categoryChartInstance].forEach(inst => {
             if (inst) {
               try { inst.dispose(); } catch (e) { /* ignore */ }
@@ -2043,7 +1802,9 @@ var Vr={},Br={};var Fr=function(){function t(t,e,n){var i=this;this._sleepAfterS
           weekTotal,
           currentMonthTotal,
           yearTotal,
-          totalAllExpenses,
+          query, fromDate, toDate, visibleCount, filteredTotal, reportRows, reportGroups, selectedIds,
+          expanded, details, detailCount, openGroup,
+          notice, failed, undo, loadWarning, undoDelete, dismissNotice,
           budgetProgress,
           budgetProgressClass,
           periodLabel,

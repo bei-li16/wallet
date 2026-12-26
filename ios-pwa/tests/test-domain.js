@@ -14,6 +14,44 @@ const row = (props = {}) =>
     updatedAt: 2000,
     ...props,
   });
+// Optional: node --expose-gc ios-pwa/tests/test-domain.js --bench
+// CPU/heap are process samples, not browser memory or IndexedDB I/O measurements.
+if (process.argv.includes("--bench")) test("synthetic ledger domain timings", () => {
+  const now = "2026-01-15", dates = Array.from({ length: 731 }, (_, i) => C.addDays(now, -i));
+  const median = values => values.sort((a, b) => a - b)[Math.floor(values.length / 2)].toFixed(3);
+  for (const n of [0, 500, 5000, 50000]) {
+    const state = C.initialState();
+    state.expenses = Array.from({ length: n }, (_, i) => row({
+      id: "test-" + i, amountCents: i % 77777 + 1, category: C.CATEGORIES[i % 8].name,
+      subcategory: "组" + (i % 32), date: dates[(i * 37) % dates.length], note: '备注,"合成"\r\n' + i,
+    }));
+    const s = C.validateState(state), records = s.expenses, csv = C.toCSV(records);
+    const sample = records.slice(0, 500);
+    for (const [name, run] of Object.entries({
+      validate: () => C.validateState(s),
+      weeks: () => C.periods(records, "week", now),
+      buckets: () => C.buckets(records, "all", "", "month"),
+      trends: () => ["week", "month", "year"].map(type => C.trend(records, type, now)),
+      readCSV: () => C.parseCSV(csv),
+      writeCSV: () => C.toCSV(records),
+      formatFirst500: () => sample.map(e => C.money(e.amountCents)),
+    })) {
+      run();
+      const wall = [], cpu = [], heap = [];
+      for (let i = 0; i < 9; i++) {
+        global.gc?.();
+        const before = process.memoryUsage().heapUsed, start = process.cpuUsage(), t = performance.now();
+        const result = run();
+        wall.push(performance.now() - t);
+        const elapsed = process.cpuUsage(start);
+        cpu.push((elapsed.user + elapsed.system) / 1000);
+        heap.push((process.memoryUsage().heapUsed - before) / 1048576);
+        assert.ok(result);
+      }
+      console.log(n, name, "median(9) wall_ms", median(wall), "cpu_ms", median(cpu), "heap_delta_MiB", median(heap));
+    }
+  }
+});
 test("amounts use integer cents, reject malformed, nonfinite, negative and excessive precision", () => {
   assert.equal(C.cents("0.29"), 29);
   assert.equal(C.cents("12.3"), 1230);
@@ -47,6 +85,22 @@ test("calendar validation and ISO cross-year week boundaries", () => {
     end: "2025-12-31",
   });
   assert.equal(C.range("month", "2024-02").end, "2024-02-29");
+});
+test("amounts display both cents even when dividing safe integers by 100 would round", () => {
+  for (const n of [0, 1, -1, 100, 99999999999, 2 ** 52, Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER]) {
+    const expect = String(Math.abs(n)).padStart(3, "0");
+    assert.equal(C.money(n).replaceAll(",", ""), (n < 0 ? "-" : "") + expect.slice(0, -2) + "." + expect.slice(-2));
+  }
+  assert.equal(C.money(987654321), "9,876,543.21");
+});
+test("calendar rejects invalid centuries, months and days; duplicate days share ISO week keys", () => {
+  for (const date of ["1900-02-29", "2100-02-29", "2025-00-10", "2025-02-00", "2024-13-01", "2024-04-31", "2024-02-1"])
+    assert.equal(C.validDate(date), false, date);
+  for (const date of ["1900-01-01", "2000-02-29", "2100-02-28", "2199-12-31"])
+    assert.equal(C.validDate(date), true, date);
+  const dates = ["2019-12-30", "2020-12-31", "2021-01-01", "2021-01-01", "2021-01-04"];
+  assert.deepEqual(C.periods(dates.map(date => row({ date })), "week", "2021-02-01"),
+    ["2021-W05", "2021-W01", "2020-W53", "2020-W01"]);
 });
 test("same-span comparison matches elapsed days, clips short months and keeps finished periods whole", () => {
   assert.deepEqual(C.sameSpan("month", "2026-10", "2026-10-06"), {
@@ -104,6 +158,28 @@ test("CSV rejects invalid dates/amounts/categories and handles duplicate IDs in 
     1,
   );
 });
+test("CSV preserves legacy bytes, quoted line breaks, logical row numbers and the first valid ID", () => {
+  const head = '\uFEFF"id",amount,"category","subcategory","date","note",createdAt,updatedAt';
+  const data = '"a",12.34,"餐饮","午餐","2026-10-01","line1\r\n""line2""",1000,2000';
+  const original = row({ note: 'line1\r\n"line2"' });
+  assert.equal(C.toCSV([original]), head + "\r\n" + data);
+  assert.deepEqual(C.parseCSV(head), { records: [], errors: [], duplicateCount: 0, total: 0 });
+  const parsed = C.parseCSV([head, "", data.replace("12.34", "-1"), data, data, "a,b,"].join("\n"));
+  assert.equal(parsed.duplicateCount, 1);
+  assert.equal(parsed.total, 4);
+  assert.deepEqual(parsed.records, [original]);
+  assert.deepEqual(parsed.errors.map(e => e.row), [2, 5]);
+  for (const csv of ["", 'a"b', '"a"c', data + '"', head + "\n" + data + '\n"invalid'])
+    assert.throws(() => C.parseCSV(csv));
+});
+test("CSV chunk boundaries preserve the exact number, order and contents of all rows", () => {
+  const rows = Array.from({ length: 513 }, (_, i) => row({ id: "test-" + i, note: '多行"\n' + i }));
+  for (const n of [255, 256, 257, 512, 513]) {
+    const records = rows.slice(0, n), text = C.toCSV(records);
+    assert.equal(text.endsWith("\r\n"), false);
+    assert.deepEqual(C.parseCSV(text).records, records);
+  }
+});
 test("import preview and merge never silently overwrite existing IDs", () => {
   const state = C.initialState();
   state.expenses = [row()];
@@ -118,6 +194,26 @@ test("import preview and merge never silently overwrite existing IDs", () => {
   assert.equal(state.expenses[0].amountCents, 999);
   C.mergeCSV(state, [row({ id: "b", subcategory: "早午餐" })]);
   assert.ok(state.subcategories.餐饮.includes("早午餐"));
+});
+test("missing or damaged CSV timestamps cannot appear newer than an existing record", () => {
+  const text = C.toCSV([row({ note: "incoming" })]);
+  const parse = stamps => C.parseCSV(text.replace(/1000,2000$/, stamps));
+  for (const stamps of [",", "1000,", "9999,"]) {
+    const parsed = parse(stamps);
+    assert.equal(parsed.errors.length, 0);
+    const state = C.initialState();
+    state.expenses.push(row());
+    assert.equal(C.mergeCSV(state, parsed.records, true).updated, 0);
+    assert.equal(state.expenses[0].note, "");
+    assert.deepEqual(C.parseCSV(C.toCSV(parsed.records)).records, parsed.records);
+  }
+  for (const stamps of ["bad,2000", "1000,-123", "1000,2025-02-29T00:00:00Z", "1000,Infinity"]) {
+    const parsed = parse(stamps);
+    assert.equal(parsed.records.length, 0);
+    assert.equal(parsed.errors.length, 1);
+  }
+  const iso = parse("1970-01-01T00:00:01.000Z,1970-01-01T08:00:02+08:00");
+  assert.deepEqual(iso.records, [row({ note: "incoming" })]);
 });
 test("complete backup round-trip and invalid schema/duplicate detection", () => {
   const state = C.initialState();
@@ -169,6 +265,29 @@ test("trend contains fixed ranges, zero fills, cross-year periods", () => {
   assert.equal(years.length, 5);
   assert.equal(years[4].value, 1234);
   assert.equal(years[0].start, "2022-01-01");
+});
+test("unsorted and sparse trends match independent inclusive filters, with overflow checks", () => {
+  const records = ["2024-02-29", "2020-12-31", "2021-01-04", "2025-01-01", "2024-02-29",
+    "2021-01-03", "2021-01-01", "2017-01-01", "2024-02-01"].map((date, i) => row({ id: String(i), date, amountCents: i + 1 }));
+  for (const now of ["2024-02-29", "2021-01-01", "2025-03-01"]) {
+    for (const type of ["week", "month", "year"]) {
+      for (const r of C.trend(records, type, now)) assert.equal(r.value, C.sum(C.within(records, r)));
+    }
+  }
+  const excessive = [{ ...row(), amountCents: Number.MAX_SAFE_INTEGER }, row()];
+  assert.throws(() => C.trend(excessive, "year", "2026-10-01"));
+  assert.throws(() => C.buckets(excessive, "all", "", "year"));
+});
+test("custom subcategories can safely use property names, without losing cents", () => {
+  const names = ["__proto__", "constructor", "toString", "__proto__"];
+  const records = names.map((subcategory, i) => row({ id: String(i), subcategory, amountCents: 101 }));
+  const state = C.validateState({ ...C.initialState(), expenses: records });
+  assert.deepEqual(state.subcategories.餐饮.slice(-3), names.slice(0, 3));
+  const [bucket] = C.buckets(records, "all", "", "month", "餐饮");
+  assert.deepEqual(bucket.parts, { ["__proto__"]: 202, constructor: 101, toString: 101 });
+  assert.equal(bucket.value, C.sum(records));
+  state.expenses[0].note = "isolated";
+  assert.equal(records[0].note, "");
 });
 test("drilled-down bar buckets preserve separate subcategories", () => {
   const records = [
@@ -265,7 +384,7 @@ test('period navigation respects supported dates, rejects invalid keys and leave
 test('subcategory chart colours stay unique beyond eight/24 groups and separate neighbouring pie sectors', () => {
   const channels=color=>[1,3,5].map(i=>parseInt(color.slice(i,i+2),16));
   const distance=(a,b)=>Math.hypot(...channels(a).map((n,i)=>n-channels(b)[i]));
-  for(const count of Array.from({length:65},(_,i)=>i)){
+  for(const count of [...Array.from({length:65},(_,i)=>i), 129, 130, 131, 5000]){
     const records=Array.from({length:count},(_,i)=>row({id:'color-'+i,category:'交通',subcategory:'组分'+String(i).padStart(2,'0'),amountCents:(count-i)*101}));
     const before=C.clone(records), groups=C.breakdown(records,'交通'), colors=groups.map(g=>g.color);
     assert.equal(new Set(colors).size,count,`${count} distinct colours required`);

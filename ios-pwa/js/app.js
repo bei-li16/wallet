@@ -1,7 +1,7 @@
 (function () {
   "use strict";
   const C = WalletCore,
-    { ref, computed, watch, nextTick, onMounted } = Vue;
+    { ref, shallowRef, computed, watch, nextTick, onMounted, onUnmounted } = Vue;
   const TimeFilter = {
     props: ["period", "periodKey", "start", "end", "options", "previous", "next", "error"],
     emits: ["update:period", "update:periodKey", "update:start", "update:end", "step"],
@@ -41,7 +41,8 @@
   };
   const app = Vue.createApp({
     setup() {
-      const state = ref(C.initialState()),
+      // Transactions replace whole snapshots. Avoid deep Vue proxies for immutable rows.
+      const state = shallowRef(C.initialState()),
         ready = ref(false),
         loadError = ref(""),
         busy = ref(false),
@@ -54,7 +55,13 @@
         newProfileName = ref(""),
         editingProfile = ref(null),
         profileNameInput = ref("");
-      let refreshPending = false;
+      let refreshPending = false, refreshSequence = 0;
+      const listeners = [];
+      let refreshTimer, disposed = false;
+      function listen(target, event, callback) {
+        target.addEventListener(event, callback);
+        listeners.push(() => target.removeEventListener(event, callback));
+      }
       const activeProfileKey = databaseName + ":active-user";
       const draftKey = () => databaseName + ":draft:" + activeProfile.value.id;
       const categories = C.CATEGORIES,
@@ -68,11 +75,10 @@
         confirm = ref(null),
         toast = ref(null);
       let toastTimer, confirmResolve, focusBefore;
-      const sorted = computed(() =>
-        [...state.value.expenses].sort(
-          (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt,
-        ),
-      );
+      function byNewest(a, b) {
+        return a.date === b.date ? b.createdAt - a.createdAt : a.date > b.date ? -1 : 1;
+      }
+      const sorted = computed(() => [...state.value.expenses].sort(byNewest));
       const monthRows = computed(() =>
         C.within(state.value.expenses, C.range("month", "", now.value)),
       );
@@ -121,10 +127,12 @@
         formError = ref(""),
         keepAdding = ref(false);
       let editingOrigin = null;
-      const dirty = computed(
-        () => !!(form.value.amount || form.value.note || editing.value ||
-          form.value.category !== "餐饮" || form.value.subcategory || form.value.date !== now.value),
-      );
+      const dirty = computed(() => {
+        const f = form.value, old = editing.value;
+        if (old) return f.amount !== (old.amountCents / 100).toFixed(2) ||
+          ["category", "subcategory", "date", "note"].some((key) => f[key] !== old[key]);
+        return !!(f.amount || f.note || f.category !== "餐饮" || f.subcategory || f.date !== now.value);
+      });
       const formSubs = computed(
         () => state.value.subcategories[form.value.category] || [],
       );
@@ -152,6 +160,7 @@
       }
       async function commit(fn, recovery = false, target = store) {
         if (busy.value || target !== store || !ready.value) return null;
+        refreshSequence++;
         busy.value = true;
         try {
           const result = await target.mutate(fn, recovery);
@@ -165,6 +174,8 @@
         }
       }
       async function boot() {
+        if (busy.value || ready.value) return;
+        busy.value = true;
         loadError.value = "";
         try {
           await store.open();
@@ -181,21 +192,23 @@
           activeProfile.value = profile;
           store.onchange = refresh;
           ready.value = true;
+          restoreDraft();
         } catch (e) {
           loadError.value = e.message;
-        }
+        } finally { busy.value = false; }
       }
       async function refresh() {
-        const old = now.value;
+        const followToday = !dirty.value && !editing.value;
         now.value = C.today();
-        if (!dirty.value && form.value.date === old) form.value.date = now.value;
-        const target = store;
+        if (followToday) form.value.date = now.value;
+        const target = store, sequence = ++refreshSequence;
+        const stale = () => disposed || sequence !== refreshSequence || target !== store;
         if (!ready.value) return;
         if (busy.value) { refreshPending = true; return; }
         refreshPending = false;
         try {
           const users = await target.profiles();
-          if (target !== store) return;
+          if (stale()) return;
           if (busy.value) { refreshPending = true; return; }
           const current = users.find((p) => p.id === target.profileId);
           if (!current) {
@@ -213,18 +226,23 @@
             finally { busy.value = false; }
             return;
           }
-          const latest = await target.load();
-          if (target !== store) return;
+          const latest = await target.load(state.value.revision);
+          if (stale()) return;
           if (busy.value) { refreshPending = true; return; }
-          if (latest.revision >= state.value.revision) state.value = latest;
-          profiles.value = users;
-          activeProfile.value = current;
+          if (latest && latest.revision > state.value.revision) {
+            state.value = latest;
+            selected.value = [];
+          }
+          if (users.length !== profiles.value.length ||
+            users.some((p, i) => p.id !== profiles.value[i].id || p.name !== profiles.value[i].name))
+            profiles.value = users;
+          if (current.name !== activeProfile.value.name) activeProfile.value = current;
           if (editingProfile.value && !users.some((p) => p.id === editingProfile.value.id)) {
             editingProfile.value = null;
             sheet.value = "profiles";
           }
         } catch (e) {
-          if (target === store) notify(e.message);
+          if (!stale()) notify(e.message);
         }
       }
       watch(busy, (value) => {
@@ -365,7 +383,7 @@
         busy.value = true;
         let deleted = false;
         try {
-          const remaining = await target.deleteProfile(profile.id);
+          const remaining = await target.deleteProfile(profile.id, snapshot.revision);
           deleted = true;
           clearProfileDraft(profile.id);
           if (profile.id === activeProfile.value.id) {
@@ -393,7 +411,12 @@
         form.value.category = name;
         form.value.subcategory = "";
       }
+      function sameRecord(a, b) {
+        return ["amountCents", "category", "subcategory", "date", "note", "createdAt", "updatedAt"]
+          .every((key) => a[key] === b[key]);
+      }
       async function saveExpense() {
+        if (busy.value || confirm.value || !ready.value) return;
         formError.value = "";
         let record;
         try {
@@ -412,21 +435,10 @@
         const result = await commit((s) => {
           if (editing.value) {
             const index = s.expenses.findIndex((e) => e.id === record.id);
-            if (
-              index < 0 ||
-              ![
-                "amountCents",
-                "category",
-                "subcategory",
-                "date",
-                "note",
-                "updatedAt",
-              ].every((k) => s.expenses[index][k] === editing.value[k])
-            )
+            if (index < 0 || !sameRecord(s.expenses[index], editing.value))
               throw new Error("这笔记录已在其他窗口修改，请重新打开记录");
             s.expenses[index] = record;
           } else s.expenses.push(record);
-          C.reconcileSubs(s);
         });
         if (result) {
           const edited = !!editing.value;
@@ -435,6 +447,7 @@
           notify(edited ? "修改已保存" : "记下了这一笔");
           if (edited) returnFromEdit();
           else if (!keepAdding.value) setTab("home");
+          else if (tab.value === "add") nextTick(() => document.querySelector?.("#amount")?.focus());
         }
       }
       async function editExpense(e) {
@@ -452,6 +465,7 @@
           tab: tab.value, sheet: sheet.value === "history" ? "history" : "",
           scroll: window.scrollY || 0,
           sheetScroll: document.querySelector?.(".sheet-body")?.scrollTop || 0,
+          detailScroll: document.querySelector?.(".report-records-scroll")?.scrollTop || 0,
         };
         editing.value = C.clone(current);
         form.value = { ...current, amount: (current.amountCents / 100).toFixed(2) };
@@ -468,6 +482,8 @@
           window.scrollTo({ top: origin?.scroll || 0, behavior: "instant" });
           const body = origin?.sheet && document.querySelector?.(".sheet-body");
           if (body) body.scrollTop = origin.sheetScroll;
+          const detail = origin?.tab === "report" && document.querySelector?.(".report-records-scroll");
+          if (detail) detail.scrollTop = origin.detailScroll;
         });
       }
       async function cancelEdit() {
@@ -489,8 +505,13 @@
         // "清空" stays on the add page; leaving an edit restores its source view.
         if (wasEditing) returnFromEdit();
       }
+      function checkRevision(snapshot, expected) {
+        if (snapshot.revision !== expected)
+          throw new Error("账本已在其他窗口更新，请核对后重试");
+      }
       async function remove(ids) {
-        const target = store;
+        const target = store, revision = state.value.revision, keys = new Set(ids);
+        const original = editing.value && keys.has(editing.value.id) ? editing.value : null;
         if (
           !ids.length ||
           !(await ask(
@@ -502,25 +523,33 @@
         )
           return;
         const result = await commit((s) => {
-          const gone = s.expenses.filter((e) => ids.includes(e.id));
-          s.expenses = s.expenses.filter((e) => !ids.includes(e.id));
+          checkRevision(s, revision);
+          const gone = [], retained = [];
+          for (const row of s.expenses) {
+            if (original?.id === row.id && !sameRecord(original, row))
+              throw new Error("这笔记录已在其他窗口修改，请重新打开记录");
+            (keys.has(row.id) ? gone : retained).push(row);
+          }
+          if (gone.length !== keys.size) throw new Error("部分记录已不存在，请重新选择");
+          s.expenses = retained;
           return gone;
         }, false, target);
         if (!result) return;
         selected.value = [];
         batch.value = false;
-        if (editing.value && ids.includes(editing.value.id)) {
+        if (original) {
           editing.value = null;
           form.value = blankForm();
           returnFromEdit();
         }
-        notify(`已删除 ${result.result.length} 笔记录`, async () => {
+        const removed = result.result;
+        notify(`已删除 ${removed.length} 笔记录`, async () => {
           const restored = await commit((s) => {
             const existing = new Set(s.expenses.map((e) => e.id));
-            s.expenses.push(
-              ...result.result.filter((e) => !existing.has(e.id)),
-            );
-            C.reconcileSubs(s);
+            for (const row of removed) {
+              if (existing.has(row.id)) throw new Error("存在相同编号的账目，已取消撤销");
+              s.expenses.push(row);
+            }
           }, false, target);
           if (restored) notify("记录已恢复");
         });
@@ -529,7 +558,8 @@
         filter = ref(""),
         filterSub = ref(""),
         batch = ref(false),
-        selected = ref([]),
+        selected = shallowRef([]),
+        selectedIds = computed(() => new Set(selected.value)),
         historyLimit = ref(60);
       // Overview and the full ledger share only their date filter. Category/search
       // filters remain local to the full ledger; exports always use the full user ledger.
@@ -553,24 +583,21 @@
       watch(ledgerPeriod, (type) => {
         if (["week", "month", "year"].includes(type)) ledgerKey.value = C.keyFor(type, now.value);
       });
-      const history = computed(() =>
-        ledgerRows.value.filter(
-          (e) =>
-            (!filter.value || e.category === filter.value) &&
-            (!filterSub.value || e.subcategory === filterSub.value) &&
-            (!search.value.trim() ||
-              `${e.date} ${e.category} ${e.subcategory} ${e.note} ${(e.amountCents / 100).toFixed(2)}`
-                .toLowerCase()
-                .includes(search.value.trim().toLowerCase())),
-        ),
-      );
+      const history = computed(() => {
+        const cat = filter.value, sub = filterSub.value, query = search.value.trim().toLowerCase();
+        if (!cat && !sub && !query) return ledgerRows.value;
+        return ledgerRows.value.filter((e) =>
+          (!cat || e.category === cat) && (!sub || e.subcategory === sub) &&
+          (!query || `${e.date} ${e.category} ${e.subcategory} ${e.note} ${(e.amountCents / 100).toFixed(2)}`
+            .toLowerCase().includes(query)));
+      });
       watch([search, filter, filterSub, ledgerPeriod, ledgerKey, ledgerStart, ledgerEnd], () => {
         selected.value = [];
         historyLimit.value = 60;
       });
       watch(filter, () => (filterSub.value = ""));
       function toggleSelected(id) {
-        selected.value = selected.value.includes(id)
+        selected.value = selectedIds.value.has(id)
           ? selected.value.filter((x) => x !== id)
           : [...selected.value, id];
       }
@@ -581,22 +608,25 @@
             : history.value.map((e) => e.id);
       }
       const historyTotal = computed(() => C.sum(history.value));
-      function grouped(rows) {
-        const map = new Map();
-        for (const row of rows) {
-          if (!map.has(row.date)) map.set(row.date, []);
-          map.get(row.date).push(row);
+      function grouped(rows, limit) {
+        const groups = [];
+        // Complete the subtotal for the last visible day even if pagination cuts through it.
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          let group = groups[groups.length - 1];
+          if (!group || group.date !== row.date) {
+            if (i >= limit) break;
+            group = { date: row.date, items: [], total: 0, hidden: 0 };
+            groups.push(group);
+          }
+          group.total += row.amountCents;
+          if (i < limit) group.items.push(row);
+          else group.hidden++;
         }
-        return [...map].map(([date, items]) => ({
-          date,
-          items,
-          total: C.sum(items),
-        }));
+        return groups;
       }
-      const recentGroups = computed(() => grouped(ledgerRows.value.slice(0, 6)));
-      const historyGroups = computed(() =>
-        grouped(history.value.slice(0, historyLimit.value)),
-      );
+      const recentGroups = computed(() => grouped(ledgerRows.value, 6));
+      const historyGroups = computed(() => grouped(history.value, historyLimit.value));
       function dateLabel(date) {
         if (date === now.value) return "今天";
         if (date === C.addDays(now.value, -1)) return "昨天";
@@ -607,8 +637,12 @@
         reportCategory = ref(""),
         chartType = ref("pie"),
         granularity = ref("month");
+      const periodLists = Object.fromEntries(["week", "month", "year"].map((type) =>
+        [type, computed(() => C.periods(state.value.expenses, type, now.value))]));
       function periodOptionsFor(type, selectedKey) {
-        return [...new Set([...C.periods(state.value.expenses, type, now.value), selectedKey])].sort().reverse();
+        if (type === "all" || type === "range") return [];
+        const options = periodLists[type].value;
+        return options.includes(selectedKey) ? options : [...options, selectedKey].sort().reverse();
       }
       function periodNavigation(type, key) {
         return {
@@ -641,8 +675,8 @@
       const reportExpanded = ref(""), reportDetailLimit = ref(30);
       const reportDetailRows = computed(() => !reportCategory.value || !reportExpanded.value ? [] :
         reportRows.value.filter((e) => (e.subcategory || "未分类") === reportExpanded.value)
-          .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt));
-      const reportDetailGroups = computed(() => grouped(reportDetailRows.value.slice(0, reportDetailLimit.value)));
+          .sort(byNewest));
+      const reportDetailGroups = computed(() => grouped(reportDetailRows.value, reportDetailLimit.value));
       function toggleReportGroup(name) {
         if (!reportCategory.value) { drill(name); return; }
         if (!reportGroups.value.some((g) => g.name === name)) return;
@@ -722,6 +756,9 @@
       watch(trendType, (type) => { trendKey.value = C.keyFor(type, now.value); });
       watch(now, (current, previous) => {
         if (trendKey.value === C.keyFor(trendType.value, previous)) trendKey.value = C.keyFor(trendType.value, current);
+        if (annualYear.value === previous.slice(0, 4)) annualYear.value = current.slice(0, 4);
+        if (period.value !== "all" && periodKey.value === C.keyFor(period.value, previous))
+          periodKey.value = C.keyFor(period.value, current);
         if (["week", "month", "year"].includes(ledgerPeriod.value) &&
           ledgerKey.value === C.keyFor(ledgerPeriod.value, previous))
           ledgerKey.value = C.keyFor(ledgerPeriod.value, current);
@@ -731,11 +768,14 @@
       const annualRows = computed(() =>
         C.within(state.value.expenses, C.range("year", annualYear.value)),
       );
+      const annualTotal = computed(() => C.sum(annualRows.value));
       const annualGroups = computed(() => C.breakdown(annualRows.value));
       const budgetInput = ref(""),
         manageCategory = ref("餐饮"),
         newSub = ref("");
+      let budgetAtOpen;
       function openBudget() {
+        budgetAtOpen = state.value.budgetCents;
         budgetInput.value = state.value.budgetCents
           ? (state.value.budgetCents / 100).toFixed(2)
           : "";
@@ -751,6 +791,8 @@
         }
         if (
           await commit((s) => {
+            if (sheet.value === "budget" && s.budgetCents !== budgetAtOpen)
+              throw new Error("月预算已在其他窗口修改，请重新打开预算");
             s.budgetCents = value;
           })
         ) {
@@ -801,7 +843,7 @@
           notify("子分类已删除");
       }
       const importInput = ref(null),
-        importData = ref(null),
+        importData = shallowRef(null),
         importNewer = ref(false),
         importName = ref("");
       let importTarget = null, previewStore = null, importSequence = 0;
@@ -842,7 +884,13 @@
       }
       async function applyImport() {
         const data = importData.value, target = previewStore, updateNewer = importNewer.value;
-        if (!data || target !== store) return;
+        const revision = state.value.revision;
+        if (!data || target !== store || busy.value) return;
+        if (data.type === "csv" && !importPreview.value.adds.length &&
+            !(updateNewer && importPreview.value.conflicts.some((entry) => entry.newer))) {
+          notify("没有可导入的新记录，原恢复点已保留");
+          return;
+        }
         if (data.type === "backup") {
           if (
             !(await ask(
@@ -854,14 +902,20 @@
           )
             return;
           if (
-            await commit((s) => Object.assign(s, C.clone(data.state)), true, target)
+            await commit((s) => {
+              checkRevision(s, revision);
+              Object.assign(s, data.state);
+            }, true, target)
           ) {
             sheet.value = "";
             notify("完整备份已恢复");
           }
         } else {
           const result = await commit(
-            (s) => C.mergeCSV(s, data.parsed.records, updateNewer),
+            (s) => {
+              checkRevision(s, revision);
+              return C.mergeCSV(s, data.parsed.records, updateNewer);
+            },
             true, target,
           );
           if (result) {
@@ -954,7 +1008,7 @@
       }
       async function restoreRecovery() {
         if (busy.value || confirm.value) return;
-        const target = store, profileName = activeProfile.value.name;
+        const target = store, profileName = activeProfile.value.name, revision = state.value.revision;
         try {
           const backup = await target.recovery();
           if (target !== store) return;
@@ -968,7 +1022,10 @@
             ))
           )
             return;
-          if (await commit((s) => Object.assign(s, backup), true, target))
+          if (await commit((s) => {
+            checkRevision(s, revision);
+            Object.assign(s, backup);
+          }, true, target))
             notify("已恢复上次导入前的账本");
         } catch (e) {
           if (target === store) notify(e.message);
@@ -979,8 +1036,30 @@
         updateReady = ref(false),
         swError = ref(""),
         persistent = ref(false);
-      let registration,
-        applyingUpdate = false;
+      let registration, applyingUpdate = false, activationTimer, installTimer;
+      const checking = ref(false);
+      function watchInstall() {
+        const worker = registration.installing;
+        if (!worker) return;
+        clearTimeout(installTimer);
+        const failure = () => {
+          if (!cacheReady.value) swError.value = "离线资源下载失败，请联网后重新检查更新";
+          else notify("新版本下载失败，仍可使用当前版本");
+        };
+        installTimer = setTimeout(failure, 30000);
+        const changed = () => {
+          if (worker.state === "redundant") failure();
+          else if (worker.state === "installed" && navigator.serviceWorker.controller) updateReady.value = true;
+          else if (worker.state === "activated") {
+            cacheReady.value = true;
+            swError.value = "";
+          } else return;
+          clearTimeout(installTimer);
+          worker.removeEventListener("statechange", changed);
+        };
+        worker.addEventListener("statechange", changed);
+        changed();
+      }
       const standalone =
         matchMedia("(display-mode: standalone)").matches ||
         navigator.standalone === true;
@@ -990,31 +1069,28 @@
           return;
         }
         try {
-          registration = await navigator.serviceWorker.register("./sw.js");
-          const watchWorker = (worker) => {
-            if (!worker) return;
-            worker.addEventListener("statechange", () => {
-              if (worker.state === "installed") {
-                if (navigator.serviceWorker.controller)
-                  updateReady.value = true;
-                else cacheReady.value = true;
-              }
-            });
-          };
-          updateReady.value = !!registration.waiting;
-          registration.addEventListener("updatefound", () =>
-            watchWorker(registration.installing),
-          );
-          watchWorker(registration.installing);
-          await navigator.serviceWorker.ready;
-          cacheReady.value = true;
-          persistent.value = !!(await navigator.storage?.persisted?.());
+          const current = await navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" });
+          if (disposed) return;
+          if (current !== registration) {
+            registration = current;
+            listen(current, "updatefound", watchInstall);
+          }
+          updateReady.value = !!current.waiting && !!navigator.serviceWorker.controller;
+          cacheReady.value = current.active?.state === "activated";
+          swError.value = "";
+          watchInstall();
+          // Registration.ready may never resolve after a failed first install.
+          navigator.serviceWorker.ready.then(() => {
+            if (!disposed) { cacheReady.value = true; swError.value = ""; }
+          });
+          try { persistent.value = !!(await navigator.storage?.persisted?.()); }
+          catch { persistent.value = false; }
         } catch (e) {
           swError.value = "离线资源尚未准备好，请联网后重试";
         }
       }
       async function updateApp() {
-        if (busy.value || confirm.value) return;
+        if (busy.value || confirm.value || checking.value) return;
         if (
           dirty.value &&
           !(await ask(
@@ -1039,28 +1115,43 @@
           return;
         }
         const reload = () => {
-          if (applyingUpdate) return;
+          if (applyingUpdate || disposed) return;
+          clearTimeout(activationTimer);
           applyingUpdate = true;
           location.reload();
         };
         if (registration?.waiting) {
+          busy.value = checking.value = true;
           notify("正在启用新版本…");
-          navigator.serviceWorker.addEventListener("controllerchange", reload, {
-            once: true,
-          });
-          registration.waiting.postMessage({ type: "ACTIVATE_UPDATE" });
+          const failed = () => {
+            navigator.serviceWorker.removeEventListener("controllerchange", reload);
+            busy.value = checking.value = false;
+            clearProfileDraft(activeProfile.value.id);
+            notify("启用超时，当前输入已保留，请重试");
+          };
+          navigator.serviceWorker.addEventListener("controllerchange", reload, { once: true });
+          activationTimer = setTimeout(failed, 15000);
+          try { registration.waiting.postMessage({ type: "ACTIVATE_UPDATE" }); }
+          catch { clearTimeout(activationTimer); failed(); }
         } else reload();
       }
       async function checkUpdate() {
-        if (!registration) {
-          await initPWA();
-        } else {
-          try {
-            await registration.update();
-            notify(registration.waiting ? "有新版本可以更新" : "已检查更新");
-          } catch (e) {
-            notify("更新检查失败，请确认网络连接");
-          }
+        if (checking.value || busy.value) return;
+        checking.value = true;
+        let timer;
+        try {
+          await Promise.race([
+            registration?.active ? registration.update() : initPWA(),
+            new Promise((_, reject) => { timer = setTimeout(reject, 15000); }),
+          ]);
+          updateReady.value = !!registration?.waiting && !!navigator.serviceWorker?.controller;
+          notify(swError.value || (updateReady.value ? "有新版本可以更新" :
+            registration?.installing ? "正在下载离线资源…" : "已检查更新"));
+        } catch {
+          notify("更新检查失败，请确认网络连接");
+        } finally {
+          clearTimeout(timer);
+          checking.value = false;
         }
       }
       async function persistStorage() {
@@ -1097,19 +1188,30 @@
             document.body.classList.add("modal-open");
           } else {
             document.body.classList.remove("modal-open");
-            nextTick(() => focusBefore?.focus());
+            nextTick(() => focusBefore?.focus({ preventScroll: true }));
           }
         },
       );
+      watch(sheet, (current, previous) => {
+        if (previous === "import" && current !== "import") {
+          importData.value = null;
+          previewStore = null;
+        }
+      });
       watch([sheet, confirm], () =>
         nextTick(() => {
           const dialogs = document.querySelectorAll('[role="dialog"]');
           dialogs[dialogs.length - 1]?.focus();
         }),
       );
-      onMounted(async () => {
-        await boot();
-        initPWA();
+      onUnmounted(() => {
+        disposed = true;
+        clearInterval(refreshTimer);
+        for (const timer of [toastTimer, activationTimer, installTimer]) clearTimeout(timer);
+        for (const stop of listeners) stop();
+        store.close();
+      });
+      function restoreDraft() {
         try {
           // The pre-profile update draft belongs to the legacy user1 only.
           const legacy = activeProfile.value.id === "user1" ? sessionStorage.getItem("wallet-pwa-draft") : null;
@@ -1124,15 +1226,20 @@
         } catch (e) {
           /* Optional update draft only. */
         }
-        document.addEventListener("visibilitychange", () => {
+      }
+      onMounted(async () => {
+        await boot();
+        if (disposed) { store.close(); return; }
+        initPWA();
+        listen(document, "visibilitychange", () => {
           if (!document.hidden) refresh();
         });
-        setInterval(() => {
+        refreshTimer = setInterval(() => {
           if (!document.hidden) refresh();
         }, 60000);
-        window.addEventListener("online", () => (offline.value = false));
-        window.addEventListener("offline", () => (offline.value = true));
-        window.addEventListener("beforeunload", (e) => {
+        listen(window, "online", () => (offline.value = false));
+        listen(window, "offline", () => (offline.value = true));
+        listen(window, "beforeunload", (e) => {
           if (dirty.value && !applyingUpdate) {
             e.preventDefault();
             e.returnValue = "";
@@ -1154,13 +1261,13 @@
               viewport.offsetTop + "px",
             );
           };
-          viewport.addEventListener("resize", adaptViewport);
-          viewport.addEventListener("scroll", adaptViewport);
-          document.addEventListener("focusin", adaptViewport);
-          document.addEventListener("focusout", adaptViewport);
+          listen(viewport, "resize", adaptViewport);
+          listen(viewport, "scroll", adaptViewport);
+          listen(document, "focusin", adaptViewport);
+          listen(document, "focusout", adaptViewport);
           adaptViewport();
         }
-        window.addEventListener("keydown", (e) => {
+        listen(window, "keydown", (e) => {
           if (e.key === "Escape") {
             if (confirm.value) answer(false);
             else closeSheet();
@@ -1247,6 +1354,7 @@
         filterSub,
         batch,
         selected,
+        selectedIds,
         historyLimit,
         history,
         historyTotal,
@@ -1302,6 +1410,7 @@
         annualNext,
         stepAnnual,
         annualRows,
+        annualTotal,
         annualGroups,
         budgetInput,
         manageCategory,
@@ -1341,6 +1450,7 @@
         updateApp,
         checkUpdate,
         persistStorage,
+        checking,
         closeSheet,
       };
     },

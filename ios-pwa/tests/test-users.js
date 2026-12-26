@@ -66,6 +66,7 @@ function harness(session = new Map(), clock = null) {
     document: { addEventListener() {}, body: { appendChild() {} },
       createElement: () => { const a = { click: () => downloads.push(a), remove() {} }; return a; } },
     Vue: {
+      shallowRef: (value) => ({ value }), onUnmounted() {},
       ref: (value) => ({ value }), computed: (fn) => ({ get value() { return fn(); } }),
       watch: (source, callback) => watchers.push({ source, callback }), nextTick: (fn) => fn?.(), onMounted: (fn) => mounted = fn,
       createApp: (options) => { ui = options.setup(); return { component() {}, mount() {} }; },
@@ -331,6 +332,9 @@ test('CSV / JSON imports and recovery affect only the explicitly selected user',
   input(h);
   await u.readImport({ target: { value: '', files: [{ name: 'one.csv', size: 100, text: async () => C.toCSV(user1.expenses) }] } });
   await u.applyImport();
+  const originalPoint = h.recoveries.get('user2');
+  await u.applyImport();
+  assert.equal(h.recoveries.get('user2'), originalPoint, 'duplicate import keeps the last valid recovery point');
   assert.equal(u.state.value.expenses.length, 2); assert.equal(h.states.get('user1').expenses.length, 1);
   const restore = u.restoreRecovery(); await tick(); u.answer(true); await restore;
   assert.equal(u.state.value.expenses.length, 1); assert.equal(u.state.value.expenses[0].note, 'two');
@@ -656,4 +660,57 @@ test('actual Vue report controls select curves/categories and expose both all-ti
   assert.deepEqual(Array.from(switches(),b=>b.props['aria-pressed']),[false,true]);
   assert.ok(nodes().some(n=>n.props?.class==='comparison-note'));
   switches()[0].props.onClick(); assert.equal(u.compareMode.value,'previous');
+});
+
+test('pagination limits rows without understating a daily total', async () => {
+  const h = harness(), u = h.ui, state = C.initialState();
+  state.expenses = Array.from({length: 61}, (_, i) => C.normalizeRecord({
+    id: 'day-' + i, amountCents: 19, date: C.today(), category: '交通', subcategory: '停车',
+  }));
+  h.states.set('user1', state);
+  await u.boot();
+  u.reportCategory.value = '交通';
+  u.toggleReportGroup('停车');
+  for (const [rows, limit] of [[u.recentGroups, 6], [u.historyGroups, 60], [u.reportDetailGroups, 30]]) {
+    const [group] = rows.value;
+    assert.equal(group.items.length, limit);
+    assert.equal(group.hidden, 61 - limit);
+    assert.equal(group.total, 1159);
+  }
+});
+
+test('unchanged refresh preserves snapshot identity and stale deletes cannot discard edits', async () => {
+  const h = harness(), u = h.ui;
+  await u.boot();
+  await save(u, '2.03', 'before');
+  const original = u.state.value, row = original.expenses[0];
+  await h.instances[0].onchange();
+  assert.equal(u.state.value, original);
+  await u.editExpense(row);
+  const deleting = u.remove([row.id]);
+  await h.instances[0].mutate(s => { s.expenses[0].note = 'other window'; });
+  u.answer(true);
+  await deleting;
+  assert.match(u.toast.value.message, /其他窗口/);
+  await h.instances[0].onchange();
+  const retry = u.remove([row.id]);
+  u.answer(true);
+  await retry;
+  assert.match(u.toast.value.message, /其他窗口/);
+  assert.equal(h.states.get('user1').expenses[0].note, 'other window');
+  await u.cancelEdit();
+  assert.equal(u.confirm.value, null);
+});
+
+test('unsaved update draft survives a failed open and is consumed on retry', async () => {
+  const key = 'wallet-ios-pwa:/ios-pwa/:draft:user1';
+  const h = harness(new Map([[key, JSON.stringify({profileId:'user1',form:{amount:'2.10'}})]]));
+  const store = h.instances[0], load = store.load;
+  store.load = async () => { throw Error('blocked'); };
+  await h.mounted();
+  assert.ok(h.session.has(key));
+  store.load = load;
+  await h.ui.boot();
+  assert.equal(h.ui.form.value.amount, '2.10');
+  assert.equal(h.session.has(key), false);
 });

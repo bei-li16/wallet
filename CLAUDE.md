@@ -13,12 +13,12 @@ Open `index.html` directly in a browser (Chrome/Edge recommended for File System
 ## Architecture
 
 ### File Structure
-- `index.html` - **Required**. Complete application (~2130 lines). Contains Vue 3 setup, ECharts chart functions, CSV operations, and all template/script
+- `index.html` - **Required**. Complete root web application. Contains Vue 3 setup, ECharts chart functions, CSV operations, and all template/script
 - `css/variables.css` - CSS custom properties (colors, fonts, spacing, shadows, transitions) - loaded via `css/style.css`
 - `css/style.css` - Global styles, imports variables.css via @import
 - `data/expenses_template.csv` - CSV template for data import/export
 - `docs/` - User documentation and development plan (Chinese)
-- `lib/` - Standalone library copies (not loaded from index.html, for reference)
+- `desktop/frontend/dist/js/vendor/` - Standalone copies used by the desktop build. The root page uses its inline copies.
 
 ### Vue App Structure (in index.html)
 
@@ -30,20 +30,16 @@ Open `index.html` directly in a browser (Chrome/Edge recommended for File System
 - `reportCategory` - Selected category for drill-down (总消费 or specific category)
 - `reportGranularity` - For all-time reports (month/year)
 
-**Computed properties for chart data:**
-- `weekChartData`, `monthChartData`, `yearChartData`, `allChartData` - Period-specific stacked bar data
-- `displayCategories` - Returns main categories or subcategories based on `reportCategory`
-- `filteredReportExpenses` - Expenses filtered by selected category
+**Chart data and lifecycle**
 
-**Chart initialization functions:**
-- `initCategoryChart(domId, data, clickHandler)` - Pie chart with click-to-drilldown
-- `initPeriodBarChart(domId, chartData, xAxisLabels, categories)` - Stacked bar chart
-- `initTrendChart(domId, labels, values)` - Line trend chart
+- `reportRows`, `reportGroups` and `details` select the period, group by share and expand the selected subcategory.
+- `barData`, `initBarChart` and `initPieChart` render report views. `initTrendLineChart` and `initCategoryRingChart` render trends.
+- `renderActiveCharts` runs after the DOM updates. Replace the shallow ledger with a new snapshot after a successful write so chart invalidation stays reliable.
 
 ### Data Storage
 
 - **localStorage** (`wallet_expenses`) - Primary storage, JSON array of expense objects
-- **CSV file** - `data/expenses.csv` (created on first sync via File System Access API in Chrome/Edge)
+- **CSV file** - User-selected path through the File System Access API in Chrome/Edge. Writes are serialized.
 - **Expense object**: `{id, amount, category, subcategory, date, note, createdAt, updatedAt}`
 - **Subcategories** stored in localStorage (`wallet_subcategories`) alongside main category definitions
 
@@ -61,5 +57,5 @@ Each has predefined subcategories stored in `subcategories` ref (localStorage ba
 
 ## Documentation
 
-- `docs/README.md` - User guide (Chinese)
+- `README.md` and `docs/优化验收.md` - Usage and verification (Chinese)
 - `docs/开发计划书.md` - Feature spec and implementation progress (Chinese)

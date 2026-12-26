@@ -15,6 +15,7 @@
     { name: "AI", icon: "ai", color: "#6878d8" },
     { name: "其他", icon: "grid", color: "#8b97a7" },
   ];
+  const categoryNames = new Set(CATEGORIES.map(c => c.name));
   const SUBS = {
     餐饮: ["早餐", "午餐", "晚餐", "零食", "饮料"],
     交通: ["打车", "公交", "地铁", "加油", "保险", "停车"],
@@ -45,7 +46,24 @@
       : h < 4 ? [0, x, c] : h < 5 ? [x, 0, c] : [c, 0, x];
     return "#" + channels.map((v) => Math.round((v + m) * 255).toString(16).padStart(2, "0")).join("");
   }
+  // Very large imports can contain thousands of different subcategories.
+  // The rounded HSL generator has finitely many colours. Beyond the normal
+  // palette use disjoint blue, orange and green RGB ranges in linear time.
+  function largePalette(count) {
+    const bases = [0x2145b4, 0xb85020, 0x23961f];
+    return Array.from({ length: count }, (_, i) => {
+      const band = i === count - 1 && i % 3 === 0 ? 1 : i % 3;
+      // Permute 18 bits, six per channel, without neighbouring repeats.
+      const variant = (Math.floor(i / 3) * 81157) & 0x3ffff;
+      const color = bases[band] + ((variant >> 12) << 16) +
+        (((variant >> 6) & 63) << 8) + (variant & 63);
+      return "#" + color.toString(16).padStart(6, "0");
+    });
+  }
+  let palette = [];
   function chartColors(count) {
+    if (count > 128) return largePalette(count);
+    if (count === palette.length) return palette;
     const colors = new Set(CHART_COLORS);
     // Keep spare candidates so a long chart does not end with similar leftovers.
     for (let i = 0; colors.size < count * 2; i++) colors.add(extraChartColor(i));
@@ -55,8 +73,8 @@
     for (let i = 0; i < count; i++) {
       let best = 0, bestScore = -1;
       if (previous) available.forEach((candidate, j) => {
-        candidate.distance = Math.min(candidate.distance, colorDistance(candidate.rgb, previous));
         let adjacent = colorDistance(candidate.rgb, previous);
+        candidate.distance = Math.min(candidate.distance, adjacent);
         // The last and first pie sectors are neighbours too.
         if (i === count - 1) adjacent = Math.min(adjacent, colorDistance(candidate.rgb, first));
         const score = candidate.distance * 0.6 + adjacent * 0.4;
@@ -67,6 +85,7 @@
       previous = chosen.rgb;
       result.push(chosen.color);
     }
+    palette = result;
     return result;
   }
   const HEADERS = [
@@ -85,6 +104,7 @@
     const d = new Date();
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
+  const monthLengths = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   function validDate(s) {
     if (
       typeof s !== "string" ||
@@ -93,8 +113,12 @@
       s > "2199-12-31"
     )
       return false;
-    const d = new Date(s + "T00:00:00Z");
-    return Number.isFinite(+d) && d.toISOString().slice(0, 10) === s;
+    const month = Number(s.slice(5, 7)), day = Number(s.slice(8));
+    if (month === 2 && day === 29) {
+      const year = Number(s.slice(0, 4));
+      return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    }
+    return day > 0 && day <= monthLengths[month];
   }
   const iso = (d) => d.toISOString().slice(0, 10);
   const addDays = (s, n) =>
@@ -109,9 +133,11 @@
     return addDays(s, -(day || 7) + 1);
   }
   function weekKey(s) {
-    const thursday = addDays(monday(s), 3),
-      year = thursday.slice(0, 4);
-    return `${year}-W${pad(Math.round((Date.parse(monday(s)) - Date.parse(monday(year + "-01-04"))) / 604800000) + 1)}`;
+    // ISO weeks belong to their Thursday's year. Its first Thursday is in W01.
+    const d = new Date(s + "T00:00:00Z");
+    d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+    const year = d.getUTCFullYear();
+    return `${year}-W${pad(1 + Math.floor((d.getTime() - Date.UTC(year, 0, 1)) / 604800000))}`;
   }
   function weekStart(key) {
     return addDays(
@@ -186,14 +212,15 @@
     return `${start.slice(0, 4)} · ${Number(start.slice(5, 7))}/${Number(start.slice(8))}–${Number(end.slice(5, 7))}/${Number(end.slice(8))}`;
   }
   function periods(records, type, now = today()) {
-    return [
-      ...new Set([
-        keyFor(type, now),
-        ...records.map((e) => keyFor(type, e.date)),
-      ]),
-    ]
-      .sort()
-      .reverse();
+    const keys = new Set([keyFor(type, now)]);
+    if (type === "week") {
+      const dates = new Set();
+      for (const e of records) dates.add(e.date);
+      for (const date of dates) keys.add(weekKey(date));
+    } else {
+      for (const e of records) keys.add(keyFor(type, e.date));
+    }
+    return [...keys].sort().reverse();
   }
   function cents(value, allowZero = false) {
     const s = String(value).trim();
@@ -205,11 +232,18 @@
       throw new Error("金额需要大于 0");
     return n;
   }
-  const money = (value) =>
-    (value / 100).toLocaleString("zh-CN", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    });
+  const currency = new Intl.NumberFormat("zh-CN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  function money(value) {
+    // At large totals a floating-point yuan amount cannot represent each cent.
+    if (Math.abs(value) >= 2 ** 52 && Number.isSafeInteger(value)) {
+      const whole = Math.trunc(value / 100);
+      return currency.format(whole).slice(0, -2) + pad(Math.abs(value % 100));
+    }
+    return currency.format(value / 100);
+  }
   function newId() {
     return typeof crypto !== "undefined" && crypto.randomUUID
       ? crypto.randomUUID()
@@ -220,6 +254,7 @@
       throw new Error(`${label}格式不正确`);
     return value;
   }
+  const validStamp = v => Number.isSafeInteger(v) && v > 0 && v <= 8640000000000000;
   function normalizeRecord(raw, legacy = false) {
     if (!raw || typeof raw !== "object") throw new Error("记录格式不正确");
     const amountCents = legacy ? cents(raw.amount) : raw.amountCents;
@@ -232,25 +267,23 @@
     if (!validDate(raw.date))
       throw new Error("日期无效，请使用 1900–2199 年的真实日期");
     const category = textField(raw.category, 40, "分类");
-    if (!CATEGORIES.some((c) => c.name === category))
+    if (!categoryNames.has(category))
       throw new Error(`不支持的分类：${category}`);
-    const now = Date.now();
-    const stamp = (v) => {
-      const n = Number(v);
-      return Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000
-        ? n
-        : now;
-    };
+    const createdAt = Number(raw.createdAt), updatedAt = Number(raw.updatedAt);
+    const createdValid = validStamp(createdAt), updatedValid = validStamp(updatedAt);
+    const fallback = createdValid && updatedValid ? 0 : Date.now();
     const id = raw.id ? textField(raw.id, 160, "记录 ID") : newId();
+    const subcategory = textField(raw.subcategory ?? "", 40, "子分类");
+    if (subcategory && !subcategory.trim()) throw new Error("子分类数据无效");
     return {
       id,
       amountCents,
       category,
-      subcategory: textField(raw.subcategory || "", 40, "子分类"),
+      subcategory,
       date: raw.date,
-      note: textField(raw.note || "", 2000, "备注"),
-      createdAt: stamp(raw.createdAt),
-      updatedAt: stamp(raw.updatedAt),
+      note: textField(raw.note ?? "", 2000, "备注"),
+      createdAt: createdValid ? createdAt : fallback,
+      updatedAt: updatedValid ? updatedAt : fallback,
     };
   }
   function initialState() {
@@ -271,49 +304,62 @@
       raw.budgetCents > 99999999999
     )
       throw new Error("预算数据无效");
-    const state = initialState(),
-      ids = new Set();
-    state.budgetCents = raw.budgetCents;
-    state.revision = Number.isSafeInteger(raw.revision) ? raw.revision : 0;
+    const state = {
+      version: 1,
+      revision: Number.isSafeInteger(raw.revision) ? raw.revision : 0,
+      expenses: [],
+      subcategories: {},
+      budgetCents: raw.budgetCents,
+    };
+    const ids = new Set(), known = {};
     for (const c of CATEGORIES) {
       // Pre-1.3 snapshots and recovery points have seven categories. Add only
       // the missing new category; preserve explicit lists, including [] and errors.
       const subs = c.name === "AI" && raw.subcategories &&
         !Object.prototype.hasOwnProperty.call(raw.subcategories, c.name)
         ? SUBS.AI : raw.subcategories && raw.subcategories[c.name];
-      if (
-        !Array.isArray(subs) ||
-        subs.some((s) => typeof s !== "string" || !s.trim() || s.length > 40) ||
-        new Set(subs).size !== subs.length
-      )
-        throw new Error("子分类数据无效");
-      state.subcategories[c.name] = [...subs];
+      if (!Array.isArray(subs)) throw new Error("子分类数据无效");
+      const names = known[c.name] = new Set();
+      for (const s of subs) {
+        if (typeof s !== "string" || !s.trim() || s.length > 40 || names.has(s))
+          throw new Error("子分类数据无效");
+        names.add(s);
+      }
+      state.subcategories[c.name] = [...names];
     }
-    state.expenses = raw.expenses.map((e) => {
-      if (!e || typeof e.id !== 'string' || !e.id || ![e.createdAt, e.updatedAt].every(t => Number.isSafeInteger(t) && t > 0 && t <= 8640000000000000)) throw new Error('账目 ID 或时间戳无效');
+    let total = 0;
+    for (const e of raw.expenses) {
+      if (!e || typeof e.id !== "string" || !e.id || !validStamp(e.createdAt) || !validStamp(e.updatedAt))
+        throw new Error("账目 ID 或时间戳无效");
       const row = normalizeRecord(e);
       if (ids.has(row.id)) throw new Error("备份中存在重复记录 ID");
       ids.add(row.id);
-      return row;
-    });
-    sum(state.expenses);
-    reconcileSubs(state);
+      state.expenses.push(row);
+      total += row.amountCents;
+      registerSub(state, known, row);
+    }
+    verifyTotal(total);
     return state;
   }
+  function registerSub(state, known, { category, subcategory }) {
+    if (subcategory && !known[category].has(subcategory)) {
+      known[category].add(subcategory);
+      state.subcategories[category].push(subcategory);
+    }
+  }
   function reconcileSubs(state) {
-    for (const e of state.expenses)
-      if (
-        e.subcategory &&
-        !state.subcategories[e.category].includes(e.subcategory)
-      )
-        state.subcategories[e.category].push(e.subcategory);
+    const known = {};
+    for (const c of CATEGORIES) known[c.name] = new Set(state.subcategories[c.name]);
+    for (const e of state.expenses) registerSub(state, known, e);
   }
   const within = (records, r) =>
     r ? records.filter((e) => e.date >= r.start && e.date <= r.end) : [];
-  function sum(records) {
-    const n = records.reduce((v, e) => v + e.amountCents, 0);
+  function verifyTotal(n) {
     if (!Number.isSafeInteger(n)) throw new Error("账目总额超出精确计算范围");
     return n;
+  }
+  function sum(records) {
+    return verifyTotal(records.reduce((v, e) => v + e.amountCents, 0));
   }
   function breakdown(records, category = "") {
     const map = new Map();
@@ -322,7 +368,7 @@
       const name = category ? e.subcategory || "未分类" : e.category;
       map.set(name, (map.get(name) || 0) + e.amountCents);
     }
-    const groups = [...map].map(([name, value]) => ({ name, value }))
+    const groups = [...map].map(([name, value]) => ({ name, value: verifyTotal(value) }))
       .sort((a, b) => b.value - a.value || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const colors = category ? chartColors(groups.length) : [];
     return groups.map((g, i) => ({ ...g, color: category ? colors[i]
@@ -331,9 +377,11 @@
   function buckets(records, type, key, granularity = "month", category = "") {
     let start, end, step, label;
     if (type === "all") {
-      const dates = records.map((e) => e.date).sort();
-      start = dates[0] || today();
-      end = dates[dates.length - 1] || today();
+      start = end = records[0]?.date || today();
+      for (const e of records) {
+        if (e.date < start) start = e.date;
+        if (e.date > end) end = e.date;
+      }
       if (granularity === "year") {
         start = start.slice(0, 4) + "-01-01";
         step = (s) => shiftMonth(s, 12);
@@ -351,38 +399,33 @@
           ? (s) => Number(s.slice(5, 7)) + "月"
           : (s) => `${Number(s.slice(5, 7))}/${Number(s.slice(8))}`;
     }
-    const rows = [];
-    for (let s = start; s <= end; s = step(s))
-      rows.push({
+    const rows = [], index = new Map();
+    const keyLength = type === "all" && granularity === "year" ? 4
+      : type === "year" || type === "all" ? 7 : 10;
+    for (let s = start; s <= end;) {
+      const next = step(s), bucket = {
         start: s,
-        end: addDays(step(s), -1),
+        end: addDays(next, -1),
         label: label(s),
         value: 0,
         parts: {},
-      });
-    const index = new Map(
-      rows.map((b, i) => [
-        type === "year" || (type === "all" && granularity === "month")
-          ? b.start.slice(0, 7)
-          : type === "all"
-            ? b.start.slice(0, 4)
-            : b.start,
-        i,
-      ]),
-    );
-    for (const e of records) {
-      const k =
-        type === "year" || (type === "all" && granularity === "month")
-          ? e.date.slice(0, 7)
-          : type === "all"
-            ? e.date.slice(0, 4)
-            : e.date;
-      const i = index.get(k);
-      if (i === undefined) continue;
-      const part = category ? e.subcategory || "未分类" : e.category;
-      rows[i].value += e.amountCents;
-      rows[i].parts[part] = (rows[i].parts[part] || 0) + e.amountCents;
+      };
+      rows.push(bucket);
+      index.set(s.slice(0, keyLength), bucket);
+      s = next;
     }
+    for (const e of records) {
+      const bucket = index.get(e.date.slice(0, keyLength));
+      if (!bucket) continue;
+      const part = category ? e.subcategory || "未分类" : e.category;
+      bucket.value += e.amountCents;
+      // User-defined names may collide with Object.prototype, e.g. "__proto__".
+      if (Object.prototype.hasOwnProperty.call(bucket.parts, part)) bucket.parts[part] += e.amountCents;
+      else Object.defineProperty(bucket.parts, part, {
+        value: e.amountCents, writable: true, enumerable: true, configurable: true,
+      });
+    }
+    for (const bucket of rows) verifyTotal(bucket.value);
     return rows;
   }
   function trend(records, type, now = today()) {
@@ -402,77 +445,92 @@
             : type === "month"
               ? key.slice(2).replace("-", "/")
               : key,
-        value: sum(within(records, r)),
+        value: 0,
         start: r.start,
         end: r.end,
       });
     }
+    // Periods are contiguous. Only one bucket can contain a given expense.
+    for (const e of records) {
+      if (e.date < list[0].start || e.date > list[count - 1].end) continue;
+      let lo = 0, hi = count - 1;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (list[mid].end < e.date) lo = mid + 1;
+        else hi = mid;
+      }
+      list[lo].value += e.amountCents;
+    }
+    for (const item of list) verifyTotal(item.value);
     return list;
   }
   // Parse records across line boundaries, including quoted embedded CR/LF.
-  function csvRows(text) {
-    text = String(text).replace(/^\uFEFF/, "");
-    const rows = [];
-    let row = [],
-      cell = "",
-      quoted = false,
-      closed = false;
-    const pushCell = () => {
-      row.push(cell);
-      cell = "";
-      closed = false;
-    };
-    const pushRow = () => {
-      pushCell();
-      if (row.some((s) => s.trim())) rows.push(row);
-      row = [];
-    };
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      if (quoted) {
-        if (ch === '"') {
-          if (text[i + 1] === '"') {
-            cell += '"';
-            i++;
-          } else {
-            quoted = false;
-            closed = true;
-          }
-        } else cell += ch;
-      } else if (ch === ",") pushCell();
-      else if (ch === "\r" || ch === "\n") {
-        if (ch === "\r" && text[i + 1] === "\n") i++;
-        pushRow();
-      } else if (ch === '"') {
-        if (cell || closed) throw new Error("CSV 引号格式不正确");
-        quoted = true;
+  function eachCSVRow(text, visit) {
+    text = String(text);
+    let i = text[0] === "\uFEFF" ? 1 : 0, row = [];
+    while (i <= text.length) {
+      if (text[i] === '"') {
+        let cell = "";
+        while (true) {
+          const start = ++i;
+          i = text.indexOf('"', start);
+          if (i < 0) throw new Error("CSV 存在未闭合的引号");
+          cell += text.slice(start, i++);
+          if (text[i] !== '"') break;
+          cell += '"';
+        }
+        row.push(cell);
+        if (i < text.length && !",\r\n".includes(text[i]))
+          throw new Error("CSV 引号后出现多余内容");
       } else {
-        if (closed) throw new Error("CSV 引号后出现多余内容");
-        cell += ch;
+        const start = i;
+        while (i < text.length && !",\r\n".includes(text[i])) {
+          if (text[i] === '"') throw new Error("CSV 引号格式不正确");
+          i++;
+        }
+        row.push(text.slice(start, i));
       }
+      const separator = text[i++];
+      if (separator === ",") continue;
+      if (separator === "\r" && text[i] === "\n") i++;
+      if (row.some((s) => s.trim())) visit(row);
+      row = [];
     }
-    if (quoted) throw new Error("CSV 存在未闭合的引号");
-    if (cell || row.length || closed) pushRow();
+  }
+  function csvRows(text) {
+    const rows = [];
+    eachCSVRow(text, row => rows.push(row));
     return rows;
   }
+  // Legacy exports can omit timestamps. Never assign import time to an
+  // unknown update: it would make an old file look newer than the ledger.
+  function csvTimestamp(value) {
+    const s = value.trim();
+    if (!s) return null;
+    const n = /^\d+$/.test(s) ? Number(s)
+      : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(s) &&
+        validDate(s.slice(0, 10)) ? Date.parse(s) : NaN;
+    if (!validStamp(n)) throw new Error("账目时间戳无效");
+    return n;
+  }
   function parseCSV(text) {
-    const rows = csvRows(text),
-      header = rows.shift();
-    if (
-      !header ||
-      HEADERS.some((h, i) => header[i] !== h) ||
-      header.length !== HEADERS.length
-    )
-      throw new Error("CSV 表头不匹配，请导入 Wallet 导出的文件");
+    const headerError = "CSV 表头不匹配，请导入 Wallet 导出的文件";
     const records = [],
       errors = [],
       seen = new Set();
-    let duplicateCount = 0;
-    rows.forEach((values, i) => {
+    let duplicateCount = 0, rowNumber = 0;
+    eachCSVRow(text, values => {
+      if (++rowNumber === 1) {
+        if (values.length !== HEADERS.length || HEADERS.some((h, i) => values[i] !== h))
+          throw new Error(headerError);
+        return;
+      }
       try {
         if (values.length !== HEADERS.length) throw new Error("列数不正确");
-        const raw = Object.fromEntries(HEADERS.map((h, n) => [h, values[n]])),
-          e = normalizeRecord(raw, true);
+        const [id, amount, category, subcategory, date, note, created, updated] = values;
+        const updatedAt = csvTimestamp(updated) ?? 1;
+        const createdAt = csvTimestamp(created) ?? updatedAt;
+        const e = normalizeRecord({ id, amount, category, subcategory, date, note, createdAt, updatedAt }, true);
         if (seen.has(e.id)) {
           duplicateCount++;
           return;
@@ -480,36 +538,46 @@
         seen.add(e.id);
         records.push(e);
       } catch (e) {
-        errors.push({ row: i + 2, message: e.message });
+        errors.push({ row: rowNumber, message: e.message });
       }
     });
-    return { records, errors, duplicateCount, total: rows.length };
+    if (!rowNumber) throw new Error(headerError);
+    return { records, errors, duplicateCount, total: rowNumber - 1 };
+  }
+  function escapeCSV(value) {
+    const text = String(value);
+    return text.includes('"') ? text.replaceAll('"', '""') : text;
   }
   function toCSV(records) {
-    const rows = records.map((e) => [
-      e.id,
-      (e.amountCents / 100).toFixed(2),
-      e.category,
-      e.subcategory,
-      e.date,
-      e.note,
-      e.createdAt,
-      e.updatedAt,
-    ]);
-    return (
-      "\uFEFF" +
-      [HEADERS, ...rows]
-        .map((row) =>
-          row
-            .map((v, i) =>
-              [1, 6, 7].includes(i)
-                ? String(v)
-                : '"' + String(v).replace(/"/g, '""') + '"',
-            )
-            .join(","),
-        )
-        .join("\r\n")
-    );
+    const header = HEADERS.map((v, i) => [1, 6, 7].includes(i) ? v : '"' + v + '"').join(",");
+    // Flush chunks to keep the intermediate field array bounded on big exports.
+    const chunks = ["\uFEFF", header], fields = [];
+    let i = 0;
+    for (const e of records) {
+      fields[i++] = '\r\n"';
+      fields[i++] = escapeCSV(e.id);
+      fields[i++] = '",';
+      fields[i++] = (e.amountCents / 100).toFixed(2);
+      fields[i++] = ',"';
+      fields[i++] = escapeCSV(e.category);
+      fields[i++] = '","';
+      fields[i++] = escapeCSV(e.subcategory);
+      fields[i++] = '","';
+      fields[i++] = escapeCSV(e.date);
+      fields[i++] = '","';
+      fields[i++] = escapeCSV(e.note);
+      fields[i++] = '",';
+      fields[i++] = e.createdAt;
+      fields[i++] = ",";
+      fields[i++] = e.updatedAt;
+      if (i >= 4096) {
+        chunks.push(fields.join(""));
+        i = 0;
+      }
+    }
+    fields.length = i;
+    chunks.push(fields.join(""));
+    return chunks.join("");
   }
   function same(a, b) {
     return [
@@ -523,9 +591,10 @@
     ].every((k) => a[k] === b[k]);
   }
   function previewImport(existing, incoming) {
-    const map = new Map(existing.map((e) => [e.id, e])),
+    const map = new Map(),
       adds = [],
       conflicts = [];
+    for (const e of existing) map.set(e.id, e);
     let duplicates = 0;
     for (const e of incoming) {
       const old = map.get(e.id);
@@ -541,15 +610,11 @@
     return { adds, conflicts, duplicates };
   }
   function mergeCSV(state, incoming, updateNewer = false) {
-    const p = previewImport(state.expenses, incoming),
-      updates = new Map(
-        p.conflicts
-          .filter((c) => updateNewer && c.newer)
-          .map((c) => [c.after.id, c.after]),
-      );
-    state.expenses = state.expenses
-      .map((e) => updates.get(e.id) || e)
-      .concat(p.adds);
+    const p = previewImport(state.expenses, incoming), updates = new Map();
+    if (updateNewer) for (const c of p.conflicts)
+      if (c.newer) updates.set(c.after.id, c.after);
+    if (updates.size) state.expenses = state.expenses.map((e) => updates.get(e.id) || e);
+    if (p.adds.length) state.expenses = state.expenses.concat(p.adds);
     reconcileSubs(state);
     return { added: p.adds.length, updated: updates.size };
   }

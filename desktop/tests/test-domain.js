@@ -89,10 +89,10 @@ eq(P.getSpecificPeriodLabel('', 'month'), '', '空具体周期 → 空标签');
   const ap = P.getAvailablePeriods(['2026-07-01', '2026-08-15'], 'month');
   eq(
     ap.map((x) => x.value),
-    [...new Set([cur, '2026-08', '2026-07'])],
+    [...new Set([cur, '2026-08', '2026-07'])].sort().reverse(),
     '可用周期：数据推导 + 当前月，最近在前'
   );
-  eq(ap[0].label, `${cur.slice(0, 4)}年${parseInt(cur.slice(5))}月`, '可用周期带中文标签');
+  eq(ap.find(p => p.value === cur).label, `${cur.slice(0, 4)}年${parseInt(cur.slice(5))}月`, '可用周期带中文标签');
   eq(P.getAvailablePeriods([], 'month').length, 1, '无数据时仅当前月');
 }
 
@@ -171,6 +171,71 @@ console.log('聚合：');
   const trend = A.getTrendData(expenses, 'year');
   eq(trend.labels.length, 5, '近 5 年标签数');
   eq(trend.data.length, 5, '近 5 年数据点数');
+}
+
+// 旧格式、损坏输入和嵌入换行。
+{
+  const row = { id: 'alpha', amount: 10.01, category: '交通', subcategory: '__proto__',
+    date: '2024-02-29', note: '往返\r\n"测试",🌈\n另一行', createdAt: 0, updatedAt: 123 };
+  const parsed = C.parseCSV(C.buildCSVContent([row, row]));
+  eq(parsed.records, [row], 'CSV 引号内 CRLF 和 LF 及时间戳 0 原样返回');
+  eq(parsed.stats.duplicateCount, 1, '同批 ID 只保留首条');
+  eq(C.parseCSV('id,amount,category,subcategory,date,note\r\nid1,2,交通,,2024-02-29,备注').stats.successCount, 1, '兼容旧六列表头');
+  eq(C.parseCSV('wrong,header').invalidHeader, true, '无效表头');
+  for (const value of [0, -1, 'NaN', '1.001', '1x', 'Infinity', '111111111111111.01']) {
+    eq(C.validAmount(value), false, '拒绝无效金额 ' + value);
+  }
+  for (const value of [0.01, 0.29, 12, '12.00', '0.40']) eq(C.validAmount(value), true, '有效金额 ' + value);
+  eq(C.validDate('2023-02-29'), false, '非闰年不存在 2 月 29 日');
+  eq(C.validDate('2024-02-29'), true, '闰日有效');
+  const rows = [row, { ...row, id: 'beta', amount: 0.99, subcategory: '', date: '2024-04-01' }];
+  const bars = A.getAllTimeChartData(rows, [], { 交通: ['停车'] }, '交通', 'month');
+  eq(bars.labels, ['2024-02','2024-03','2024-04'], '全时段按月含空档期');
+  eq(bars.datasets.map(d => d.data), [[0,0,0],[10.01,0,0],[0,0,0.99]], '未配置的导入类别、空子类与原型属性均计入柱图');
+  const pie = A.getCategoryPieData(rows, [], { 交通: ['停车'] }, '交通');
+  eq(pie.map(d => d.value), [10.01,0.99], '饼图按金额降序');
+  eq(pie.map(d => d.itemStyle.color), bars.datasets.slice(1).map(d => d.itemStyle.color), '同组饼图和柱图同色');
+  eq(A.sumAmounts(Array(50000).fill({ amount: 0.29 })), 14500, '五万笔逐分累计');
+  const today = dayjs().format('YYYY-MM-DD');
+  for (const u of ['week','month','year']) {
+    eq(A.getTrendData([{ ...row, date: today }], u).data.at(-1), row.amount, u + ' 末桶包含今日');
+  }
+}
+
+// 模拟 localStorage 写满、旧版本读取、同步冲突。
+{
+  const data = new Map();
+  let blocked;
+  global.localStorage = {
+    getItem: k => data.get(k) ?? null,
+    setItem(k, v) {
+      if (k === blocked) throw new Error('quota');
+      data.set(k, String(v));
+    },
+    removeItem: k => data.delete(k)
+  };
+  loadWindowIIFE(J('storage.js'));
+  const S = global.WalletStorage;
+  const row = { id: 'a', date: '2026-01-01', amount: 12.34, category: '交通', subcategory: '停车' };
+  data.set('wallet_expenses', JSON.stringify([row]));
+  eq(S.loadExpenses().list, [row], '旧版账本无迁移可读');
+  blocked = S.KEYS.expenses;
+  try { S.saveExpenses([], 0); } catch { /* 模拟额度写满 */ }
+  eq(S.getRev(), 0, '存储失败回滚修订号');
+  eq(S.loadExpenses().list, [row], '存储失败原账本不变');
+  blocked = null;
+  S.saveExpenses([row], 0);
+  try { S.saveExpenses([], 0); } catch { /* 过期写入 */ }
+  eq(S.loadExpenses().list, [row], '过期窗口不能直接覆盖');
+  try { S.markSynced('qa.csv', '1', 0, 123); } catch { /* 过期同步 */ }
+  eq(S.getSyncedRev(), 0, '写盘中的新修订保持未同步');
+  S.markSynced('qa.csv', '1', 1, 123);
+  eq([S.getSyncedRev(), S.getCsvPath(), S.getLastSyncAt()], [1, 'qa.csv', 123], '同步快照校验通过');
+  data.set(S.KEYS.expenses, '[broken');
+  const r = S.loadExpenses();
+  eq([r.corrupt, data.get(r.backup), data.get(S.KEYS.expenses)], [true, '[broken', '[broken'], '损坏 JSON 备份成功且原文保留');
+  data.set(S.KEYS.expenses, JSON.stringify([row, row]));
+  eq(S.loadExpenses().corrupt, true, '重复 ID 保护');
 }
 
 // ---------- 结果 ----------

@@ -1,10 +1,4 @@
-/**
- * 报表/趋势聚合逻辑（纯函数，零框架依赖）
- *
- * 从原 index.html 平移，两处行为修正：
- * - 所有金额求和结果 round2，消除浮点累计误差（如 0.1+0.2）
- * - 下钻时子类颜色仍按调色板取模，与原版一致
- */
+/** 按本地日历日期分桶，统一以分累加。 */
 (function (global) {
   'use strict';
 
@@ -18,244 +12,124 @@
     return Math.round((n + Number.EPSILON) * 100) / 100;
   }
 
+  function cents(amount) {
+    return Math.round(amount * 100);
+  }
+
   function sumAmounts(list) {
-    return round2(list.reduce((sum, e) => sum + e.amount, 0));
+    return list.reduce((sum, e) => sum + cents(e.amount), 0) / 100;
   }
 
-  /**
-   * 指定周期（周/月/年，含具体周期）的堆叠柱状图数据
-   *
-   * @returns {{ labels: string[], datasets: Array<{name, data, itemStyle}> }}
-   */
-  function getChartDataForPeriod(expenses, categories, subcategories, reportCategory, period, specificPeriod) {
-    const TOTAL_KEY = '总消费';
-    const format = period === 'year' ? 'YYYY-MM' : 'YYYY-MM-DD';
+  const TOTAL = '总消费';
+  function palette(index) {
+    return SUBCATEGORY_COLORS[index] || `hsl(${Math.round(index * 137.508) % 360}, 70%, 62%)`;
+  }
+
+  // CSV 中未配置的类别也要统计。Map 允许用户类别名与原型属性同名。
+  function seriesFor(categories, subcategories, category) {
+    const series = new Map();
+    if (category === TOTAL) {
+      for (const item of categories) series.set(item.name, item.color);
+    } else if (Array.isArray(subcategories[category])) {
+      for (const sub of subcategories[category]) series.set(sub, palette(series.size));
+    }
+    return series;
+  }
+
+  function keyFor(row, category) {
+    return category === TOTAL ? row.category : row.subcategory || '未分类';
+  }
+
+  function bars(rows, categories, subs, category, start, end, unit) {
+    const fmt = { day: 'YYYY-MM-DD', month: 'YYYY-MM', year: 'YYYY' }[unit];
+    const labels = [];
+    const index = new Map();
+    const colors = seriesFor(categories, subs, category);
+    const data = new Map();
+    for (let d = start; d <= end; d = d.add(1, unit)) {
+      const key = d.format(fmt);
+      index.set(key, labels.length);
+      labels.push(key);
+    }
+    for (const row of rows) {
+      if (category !== TOTAL && row.category !== category) continue;
+      const i = index.get(row.date.slice(0, fmt.length));
+      if (i === undefined) continue;
+      const name = keyFor(row, category);
+      if (!colors.has(name)) colors.set(name, palette(colors.size));
+      if (!data.has(name)) data.set(name, new Array(labels.length).fill(0));
+      data.get(name)[i] += cents(row.amount);
+    }
+    return {
+      labels,
+      datasets: Array.from(colors, ([name, color]) => ({
+        name,
+        data: data.has(name) ? data.get(name).map(n => n / 100) : new Array(labels.length).fill(0),
+        itemStyle: { color }
+      }))
+    };
+  }
+
+  function getChartDataForPeriod(rows, categories, subs, category, period, specificPeriod) {
     const { start, end } = WalletPeriods.getPeriodRange(period, specificPeriod);
+    return bars(rows, categories, subs, category, start, end, period === 'year' ? 'month' : 'day');
+  }
 
+  function getAllTimeChartData(rows, categories, subs, category, granularity) {
+    if (!rows.length) return { labels: [], datasets: [] };
+    let first = rows[0].date;
+    let last = first;
+    for (const row of rows) {
+      if (row.date < first) first = row.date;
+      if (row.date > last) last = row.date;
+    }
+    const unit = granularity === 'month' ? 'month' : 'year';
+    return bars(rows, categories, subs, category, dayjs(first).startOf(unit), dayjs(last), unit);
+  }
+
+  function getCategoryPieData(rows, categories, subs, category) {
+    const colors = seriesFor(categories, subs, category);
+    const totals = new Map();
+    for (const row of rows) {
+      if (category !== TOTAL && row.category !== category) continue;
+      const name = keyFor(row, category);
+      if (!colors.has(name)) colors.set(name, palette(colors.size));
+      totals.set(name, (totals.get(name) || 0) + cents(row.amount));
+    }
+    return Array.from(totals, ([name, value]) => ({
+      name, value: value / 100, itemStyle: { color: colors.get(name) }
+    })).filter(item => item.value > 0).sort((a, b) => b.value - a.value);
+  }
+
+  // 近 8 周、12 个月或 5 年，只遍历一次账本。按本地自然日生成周，跨夏令时同样适用。
+  function getTrendData(rows, unit) {
+    const n = { week: 8, month: 12, year: 5 }[unit];
+    const start = dayjs().startOf(unit).subtract(n - 1, unit);
     const labels = [];
-    const isDrilldown = reportCategory !== TOTAL_KEY;
-    const displayItems = isDrilldown
-      ? (subcategories[reportCategory] || []).map((sub) => ({
-          name: sub,
-          color: SUBCATEGORY_COLORS[(subcategories[reportCategory] || []).indexOf(sub) % SUBCATEGORY_COLORS.length]
-        }))
-      : categories.map((c) => ({ name: c.name, color: c.color }));
-
-    const dataMap = {};
-    let current = start.clone();
-    while (current.isBefore(end) || current.isSame(end)) {
-      const key = current.format(format);
-      labels.push(key);
-      displayItems.forEach((item) => {
-        if (!dataMap[item.name]) dataMap[item.name] = [];
-      });
-      current = period === 'year' ? current.add(1, 'month') : current.add(1, 'day');
+    const data = new Array(n).fill(0);
+    const index = new Map();
+    const fmt = { week: 'YYYY-MM-DD', month: 'YYYY-MM', year: 'YYYY' }[unit];
+    for (let i = 0; i < n; i++) {
+      const d = start.add(i, unit);
+      labels.push(d.format({ week: 'MM/DD', month: 'YYYY/MM', year: 'YYYY' }[unit]));
+      if (unit === 'week') {
+        for (let j = 0; j < 7; j++) index.set(d.add(j, 'day').format(fmt), i);
+      } else index.set(d.format(fmt), i);
     }
-
-    const filtered = expenses.filter((e) => {
-      const d = dayjs(e.date);
-      return d.isSameOrAfter(start) && d.isSameOrBefore(end);
-    });
-
-    labels.forEach((label) => {
-      const dayExpenses = filtered.filter((e) => {
-        const d = dayjs(e.date);
-        if (period === 'year') {
-          return d.format('YYYY-MM') === label;
-        }
-        return d.format('YYYY-MM-DD') === label;
-      });
-
-      displayItems.forEach((item) => {
-        const total = dayExpenses
-          .filter((e) => {
-            if (isDrilldown) {
-              return e.category === reportCategory && e.subcategory === item.name;
-            }
-            return e.category === item.name;
-          })
-          .reduce((sum, e) => sum + e.amount, 0);
-        dataMap[item.name].push(round2(total));
-      });
-    });
-
-    return {
-      labels,
-      datasets: displayItems.map((item) => ({
-        name: item.name,
-        data: dataMap[item.name] || [],
-        itemStyle: { color: item.color }
-      }))
-    };
+    for (const row of rows) {
+      const i = index.get(row.date.slice(0, fmt.length));
+      if (i !== undefined) data[i] += cents(row.amount);
+    }
+    return { labels, data: data.map(n => n / 100) };
   }
 
-  /**
-   * 总报（最早→最晚记录）按月/按年颗粒度的堆叠柱状图数据
-   */
-  function getAllTimeChartData(expenses, categories, subcategories, reportCategory, granularity) {
-    const TOTAL_KEY = '总消费';
-    if (expenses.length === 0) {
-      return { labels: [], datasets: [] };
-    }
-
-    const sorted = [...expenses].sort((a, b) => new Date(a.date) - new Date(b.date));
-    const firstDate = dayjs(sorted[0].date);
-    const lastDate = dayjs(sorted[sorted.length - 1].date);
-
-    const isDrilldown = reportCategory !== TOTAL_KEY;
-    const subCats = isDrilldown ? subcategories[reportCategory] || [] : [];
-    const displayItems = isDrilldown
-      ? subCats.map((sub, idx) => ({ name: sub, color: SUBCATEGORY_COLORS[idx % SUBCATEGORY_COLORS.length] }))
-      : categories.map((c) => ({ name: c.name, color: c.color }));
-
-    const isMonth = granularity === 'month';
-    const fmt = isMonth ? 'YYYY-MM' : 'YYYY';
-    const unit = isMonth ? 'month' : 'year';
-
-    const labels = [];
-    const dataMap = {};
-    let current = isMonth ? firstDate.startOf('month') : firstDate.startOf('year');
-
-    while (current.isBefore(lastDate) || current.isSame(lastDate)) {
-      const key = current.format(fmt);
-      labels.push(key);
-      displayItems.forEach((item) => {
-        if (!dataMap[item.name]) dataMap[item.name] = [];
-      });
-      current = current.add(1, unit);
-    }
-
-    sorted.forEach((e) => {
-      const key = dayjs(e.date).format(fmt);
-      const idx = labels.indexOf(key);
-      if (idx !== -1) {
-        displayItems.forEach((item) => {
-          if (isDrilldown) {
-            if (e.category === reportCategory && e.subcategory === item.name) {
-              dataMap[item.name][idx] = (dataMap[item.name][idx] || 0) + e.amount;
-            }
-          } else if (e.category === item.name) {
-            dataMap[item.name][idx] = (dataMap[item.name][idx] || 0) + e.amount;
-          }
-        });
-      }
-    });
-
-    return {
-      labels,
-      datasets: displayItems.map((item) => ({
-        name: item.name,
-        data: (dataMap[item.name] || []).map(round2),
-        itemStyle: { color: item.color }
-      }))
-    };
-  }
-
-  /**
-   * 饼图数据：顶层按主类，下钻按子类；过滤 0 值
-   */
-  function getCategoryPieData(filteredExpenses, categories, subcategories, reportCategory) {
-    const TOTAL_KEY = '总消费';
-    if (!filteredExpenses || filteredExpenses.length === 0) {
-      return [];
-    }
-
-    const targetExpenses =
-      reportCategory === TOTAL_KEY
-        ? filteredExpenses
-        : filteredExpenses.filter((e) => e.category === reportCategory);
-
-    const data = {};
-    targetExpenses.forEach((e) => {
-      const key = reportCategory === TOTAL_KEY ? e.category : e.subcategory;
-      data[key] = (data[key] || 0) + e.amount;
-    });
-
-    const entries = Object.entries(data)
-      .filter(([, v]) => v > 0)
-      .map(([name, v]) => [name, round2(v)]);
-
-    if (reportCategory === TOTAL_KEY) {
-      const colorOf = (name) => {
-        const c = categories.find((x) => x.name === name);
-        return c ? c.color : '#6b7280';
-      };
-      return entries.map(([name, value]) => ({ name, value, itemStyle: { color: colorOf(name) } }));
-    }
-    return entries.map(([name, value], idx) => ({
-      name,
-      value,
-      itemStyle: { color: SUBCATEGORY_COLORS[idx % SUBCATEGORY_COLORS.length] }
-    }));
-  }
-
-  /**
-   * 趋势页折线数据：近 8 周 / 近 12 月 / 近 5 年
-   */
-  function getTrendData(expenses, granularity) {
-    const labels = [];
-    const data = [];
-
-    if (granularity === 'week') {
-      for (let i = 7; i >= 0; i--) {
-        const start = dayjs().subtract(i, 'week').startOf('week');
-        const end = dayjs().subtract(i, 'week').endOf('week');
-        labels.push(start.format('MM/DD'));
-        data.push(
-          sumAmounts(
-            expenses.filter((e) => {
-              const d = dayjs(e.date);
-              return d.isSameOrAfter(start) && d.isSameOrBefore(end);
-            })
-          )
-        );
-      }
-    } else if (granularity === 'month') {
-      for (let i = 11; i >= 0; i--) {
-        const d = dayjs().subtract(i, 'month');
-        labels.push(d.format('YYYY/MM'));
-        data.push(
-          sumAmounts(expenses.filter((e) => dayjs(e.date).format('YYYY-MM') === d.format('YYYY-MM')))
-        );
-      }
-    } else {
-      const currentYear = dayjs().year();
-      for (let y = currentYear - 4; y <= currentYear; y++) {
-        labels.push(y.toString());
-        data.push(sumAmounts(expenses.filter((e) => dayjs(e.date).year() === y)));
-      }
-    }
-    return { labels, data };
-  }
-
-  /**
-   * 趋势页"今年类别占比"环形图数据
-   */
-  function getYearPieData(expenses, categories) {
-    const yearStart = dayjs().startOf('year').format('YYYY-MM-DD');
-    const yearEnd = dayjs().endOf('year').format('YYYY-MM-DD');
-    const data = {};
-    expenses
-      .filter((e) => e.date >= yearStart && e.date <= yearEnd)
-      .forEach((e) => {
-        data[e.category] = (data[e.category] || 0) + e.amount;
-      });
-    return Object.entries(data)
-      .filter(([, v]) => v > 0)
-      .map(([name, v]) => {
-        const c = categories.find((x) => x.name === name);
-        return { name, value: round2(v), itemStyle: { color: c ? c.color : '#6b7280' } };
-      });
+  function getYearPieData(rows, categories) {
+    const year = dayjs().format('YYYY');
+    return getCategoryPieData(rows.filter(e => e.date.startsWith(year)), categories, {}, TOTAL);
   }
 
   global.WalletAggregate = {
-    SUBCATEGORY_COLORS,
-    round2,
-    sumAmounts,
-    getChartDataForPeriod,
-    getAllTimeChartData,
-    getCategoryPieData,
-    getTrendData,
-    getYearPieData
+    SUBCATEGORY_COLORS, round2, cents, sumAmounts, keyFor,
+    getChartDataForPeriod, getAllTimeChartData, getCategoryPieData, getTrendData, getYearPieData
   };
 })(window);

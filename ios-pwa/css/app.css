@@ -44,7 +44,7 @@
   --tabbar-gap: max(10px, calc(env(safe-area-inset-bottom) - 8px));
   --tabbar-space: calc(var(--tabbar-h) + var(--tabbar-gap));
   font-family: var(--font);
-  font-size: 16px;
+  font-size: 100%;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
@@ -214,7 +214,6 @@ strong {
 }
 .profile-pill::after,
 .settings-button::after,
-.step-button::after,
 .balance-footer button::after {
   content: "";
   position: absolute;
@@ -451,7 +450,7 @@ strong {
   gap: 6px;
   margin: 18px 0 14px;
   font-family: var(--font-num);
-  font-size: clamp(34px, 11vw, 46px);
+  font-size: clamp(19px, min(11vw, 136vw / var(--digits, 8), 860px / var(--digits, 8)), 46px);
   font-weight: 700;
   line-height: 1.1;
   letter-spacing: -1px;
@@ -546,7 +545,7 @@ strong {
 .summary-grid strong {
   display: block;
   font-family: var(--font-num);
-  font-size: clamp(15px, 4.2vw, 17px);
+  font-size: clamp(0.875rem, 4.2vw, 1.0625rem);
   font-weight: 650;
   letter-spacing: -0.2px;
   font-variant-numeric: tabular-nums;
@@ -568,6 +567,8 @@ strong {
 .budget-top,
 .budget-bottom {
   display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -650,7 +651,12 @@ strong {
   font-size: 13px;
   font-weight: 500;
 }
+.day-heading small {
+  color: var(--text-2);
+  font-size: 0.9em;
+}
 .day-heading span:last-child {
+  margin-left: auto;
   font-family: var(--font-num);
   font-variant-numeric: tabular-nums;
 }
@@ -703,7 +709,7 @@ strong {
 }
 .record-copy strong {
   overflow: hidden;
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -711,7 +717,7 @@ strong {
 .record-copy > span {
   overflow: hidden;
   color: var(--text-2);
-  font-size: 13px;
+  font-size: 0.8125rem;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -847,7 +853,7 @@ strong {
   background: transparent;
   caret-color: var(--accent);
   font-family: var(--font-num);
-  font-size: 44px;
+  font-size: clamp(20px, min(114vw / max(1, var(--digits)), 730px / max(1, var(--digits))), 44px);
   font-weight: 700;
   letter-spacing: -1px;
   font-variant-numeric: tabular-nums;
@@ -907,8 +913,10 @@ strong {
   gap: 8px;
 }
 .chips button {
-  min-height: 36px;
-  padding: 0 14px;
+  min-height: 44px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: 4px 14px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: var(--surface-2);
@@ -1096,7 +1104,7 @@ strong {
 }
 .segmented button {
   flex: 1;
-  min-height: 34px;
+  min-height: 44px;
   border-radius: 10px;
   color: var(--text);
   font-size: 14px;
@@ -1124,15 +1132,8 @@ strong {
 .ledger-time-filter {
   margin-bottom: 16px;
 }
-.ledger-time-filter .segmented button {
-  min-height: 40px;
-}
 .ledger-time-filter .period-navigation {
   justify-content: center;
-}
-.ledger-time-filter .step-button,
-.ledger-time-filter .select-wrap {
-  min-height: 44px;
 }
 .ledger-date-range {
   display: grid;
@@ -1199,7 +1200,7 @@ strong {
   place-items: center;
   flex-shrink: 0;
   width: 36px;
-  height: 36px;
+  min-height: 44px;
   border-radius: 50%;
   background: var(--surface);
   box-shadow: var(--shadow-card);
@@ -1340,8 +1341,8 @@ strong {
 .chart-switch button {
   display: grid;
   place-items: center;
-  width: 40px;
-  height: 32px;
+  width: 44px;
+  height: 44px;
   border-radius: 9px;
   color: var(--text-2);
   transition:
@@ -1360,7 +1361,7 @@ strong {
 .report-amount {
   margin: 6px 0 6px;
   font-family: var(--font-num);
-  font-size: 34px;
+  font-size: clamp(18px, min(129vw / var(--digits, 8), 800px / var(--digits, 8)), 34px);
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: -0.8px;
@@ -1578,7 +1579,7 @@ strong {
 }
 .report-records-caption {
   margin: 3px 0 0;
-  font-size: 11px;
+  font-size: 0.75rem;
   color: var(--text-2);
 }
 .report-records-scroll {
@@ -1615,7 +1616,7 @@ strong {
   -webkit-line-clamp: 2;
   overflow-wrap: anywhere;
   white-space: normal;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.5;
   font-weight: 400;
 }
@@ -1633,9 +1634,18 @@ strong {
   margin-top: 12px;
 }
 .breakdown-row .category-symbol {
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   border-radius: 11px;
+  .report-toolbar .step-button {
+    width: 38px;
+    height: 38px;
+  }
+  .report-toolbar .step-button::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+  }
 }
 .breakdown-row .category-symbol svg {
   width: 20px;
@@ -1943,8 +1953,8 @@ strong {
   border-top: 0.5px solid var(--separator);
 }
 .chart-detail-footer button {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   color: var(--accent);
   font-size: 24px;
   line-height: 1;
@@ -2163,6 +2173,8 @@ strong {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   gap: 8px;
   margin: 22px 16px 6px;
   color: var(--text-2);
@@ -3010,6 +3022,52 @@ strong {
   .select-wrap {
     padding: 0 10px;
   }
+}
+/* A narrow column must never separate an amount from its cents. */
+.summary-grid.stacked,
+.trend-metrics.stacked {
+  grid-template-columns: 1fr;
+  row-gap: 6px;
+}
+.summary-grid.stacked > div,
+.trend-metrics.stacked > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  justify-content: space-between;
+  border: 0;
+}
+.trend-metrics.stacked > div + div {
+  padding-left: 0;
+}
+.summary-grid.stacked strong,
+.trend-metrics.stacked strong {
+  margin-left: auto;
+  font-size: 1rem;
+}
+.budget-bottom, .chart-details > div {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.breakdown-line:first-child {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.breakdown-amount {
+  margin-left: auto;
+}
+.form-row:focus-within, .search-box:focus-within, textarea:focus-visible,
+input:not([type="checkbox"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+.form-row input:focus-visible, .amount-entry input:focus-visible {
+  outline: none;
+}
+.record, .form-row, .amount-entry {
+  scroll-margin-block: 16px calc(var(--tabbar-space) + 24px);
 }
 @media (prefers-reduced-motion: reduce) {
   *,

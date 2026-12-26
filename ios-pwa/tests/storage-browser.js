@@ -50,6 +50,12 @@ document.querySelector("#run").onclick = async () => {
       "50 concurrent mutations across connections preserve every record",
     );
     assert(C.sum(state.expenses) === 1450, "stored integer totals stay exact");
+    assert(await b.load(state.revision) === null && (await b.load(49)).revision === 50,
+      "refresh skips unchanged snapshots but still loads changes from a second connection");
+    let changed = false;
+    try { await b.deleteProfile("user1", 49); } catch (error) { changed = /变化/.test(error.message); }
+    assert(changed && (await a.load()).revision === 50,
+      "a stale confirmation cannot delete a newer ledger");
     let aborted = false;
     try {
       await a.mutate((s) => {
@@ -87,6 +93,31 @@ document.querySelector("#run").onclick = async () => {
       (await a.recovery()).expenses.length === 50,
       "replacement retains previous snapshot recovery",
     );
+    const previous = await a.load();
+    const rejected = await Promise.allSettled([
+      a.mutate(s => { s.expenses[0].amountCents = -1; }, true),
+      b.mutate(async s => { s.budgetCents = 1; await Promise.resolve(); }, true),
+    ]);
+    assert(rejected.every(r => r.status === "rejected") &&
+      JSON.stringify(await b.load()) === JSON.stringify(previous) &&
+      (await a.recovery()).expenses.length === 50,
+      "invalid and asynchronous mutations roll back both state and recovery");
+    const detached = await a.mutate(s => {
+      s.expenses[0].note = "edited";
+      s.subcategories.餐饮.push("test-only");
+      s.revision = 999;
+      return s;
+    }, true);
+    detached.result.expenses[0].note = "too late";
+    assert(JSON.stringify(await b.recovery()) === JSON.stringify(previous) &&
+      detached.state.revision === previous.revision + 1 &&
+      detached.state.expenses[0].note === "edited" && (await b.load()).expenses[0].note === "edited",
+      "in-place edits cannot alias recovery, override revision or mutate the committed result later");
+    const closing = new WalletStore(name);
+    connections.push(closing); await closing.open();
+    const saved = await closing.mutate(s => { s.expenses[0].note = "on close"; closing.close(); });
+    assert(saved.state.expenses[0].note === "on close" && (await a.load()).expenses[0].note === "on close",
+      "closing during save cannot strand a committed mutation when its channel is closed");
     a.db.close();
     a.db = null;
     await a.open();
@@ -193,7 +224,7 @@ document.querySelector("#run").onclick = async () => {
       "concurrent renames enforce uniqueness in serialized IndexedDB transactions");
     const survivorBefore = JSON.stringify(await m2.load());
     const deletedAndLateWrite = await Promise.allSettled([
-      m1.deleteProfile("user1"), m1.mutate((s) => s.expenses.push(row("late-write"))),
+      m1.deleteProfile("user1", (await m1.load()).revision), m1.mutate((s) => s.expenses.push(row("late-write"))),
     ]);
     const rawDeleted = await new Promise((resolve) => {
       const wallet = m1.db.transaction("wallet").objectStore("wallet"), values = {};
@@ -231,6 +262,26 @@ document.querySelector("#run").onclick = async () => {
     });
     assert(corruptRejected && JSON.stringify(raw) === JSON.stringify(corrupt),
       "migration preserves corrupt legacy bytes instead of silently replacing them with an empty ledger");
+    for (const value of [null, false, 0, "", undefined]) {
+      await new Promise((resolve, reject) => {
+        const tx = bad.db.transaction("wallet", "readwrite"), wallet = tx.objectStore("wallet");
+        wallet.put(value, bad.stateKey); wallet.put(value, bad.recoveryKey);
+        tx.oncomplete = resolve; tx.onabort = () => reject(tx.error);
+      });
+      const attempts = await Promise.allSettled([
+        bad.load(0), bad.recovery(), bad.mutate(s => { s.budgetCents = 1; }, true),
+        bad.deleteProfile("user1", 0),
+      ]);
+      const untouched = await new Promise((resolve, reject) => {
+        const tx = bad.db.transaction("wallet"), wallet = tx.objectStore("wallet");
+        const state = wallet.openCursor(bad.stateKey), recovery = wallet.openCursor(bad.recoveryKey);
+        tx.oncomplete = () => resolve(state.result && recovery.result &&
+          Object.is(state.result.value, value) && Object.is(recovery.result.value, value));
+        tx.onabort = () => reject(tx.error);
+      });
+      assert(untouched && attempts.every(r => r.status === "rejected"),
+        "corrupt values remain recoverable and cannot pass as empty ledgers: " + String(value));
+    }
     const c1 = new WalletStore(categoryName), c2 = new WalletStore(categoryName, "user2");
     connections.push(c1, c2); await c1.open(); await c2.open();
     const own = C.initialState(); own.subcategories.AI = []; own.budgetCents = 500;

@@ -133,14 +133,13 @@
   function getAvailablePeriods(dates, period) {
     const periods = new Set();
     const now = dayjs();
-    dates.forEach((dateStr) => {
-      const d = dayjs(dateStr);
+    new Set(dates).forEach((dateStr) => {
       if (period === 'week') {
-        periods.add(getISOWeekString(d));
+        periods.add(getISOWeekString(dateStr));
       } else if (period === 'month') {
-        periods.add(d.format('YYYY-MM'));
+        periods.add(dateStr.slice(0, 7));
       } else if (period === 'year') {
-        periods.add(d.format('YYYY'));
+        periods.add(dateStr.slice(0, 4));
       }
     });
     if (period === 'week') {

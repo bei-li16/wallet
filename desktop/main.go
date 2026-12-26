@@ -4,11 +4,15 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -25,9 +29,10 @@ var assets embed.FS
 type App struct {
 	ctx context.Context
 	// allowExit：前端已处理退出询问（同步/放弃），允许真正退出
-	allowExit bool
+	allowExit atomic.Bool
 	// unsavedChanges：前端标记的存在未同步 CSV 的数据变动
-	unsavedChanges bool
+	unsavedChanges atomic.Bool
+	fileMu         sync.Mutex
 }
 
 func NewApp() *App {
@@ -40,18 +45,18 @@ func (a *App) startup(ctx context.Context) {
 
 // SetUnsynced 前端在数据变动/完成同步后调用，维护"是否有未同步修改"标记
 func (a *App) SetUnsynced(dirty bool) {
-	a.unsavedChanges = dirty
+	a.unsavedChanges.Store(dirty)
 }
 
 // ResolveExit 前端在用户对退出弹窗做出选择后调用，放行退出
 func (a *App) ResolveExit() {
-	a.allowExit = true
+	a.allowExit.Store(true)
 	wruntime.Quit(a.ctx)
 }
 
 // shouldAskExit 是否需要弹窗询问（干净状态或已放行则直接退出）
 func (a *App) shouldAskExit() bool {
-	return !a.allowExit && a.unsavedChanges
+	return !a.allowExit.Load() && a.unsavedChanges.Load()
 }
 
 // beforeClose 拦截窗口关闭：有未同步修改时阻止关闭并发事件让前端弹窗询问
@@ -89,24 +94,88 @@ func (a *App) PickOpenCsv() (string, error) {
 	})
 }
 
-// ReadTextFile 读取文本文件（CSV 导入）
+const maxCsvBytes = 50 << 20
+
+// ReadTextFile 限制桥上传输的体积，拒绝有损的编码转换。
 func (a *App) ReadTextFile(path string) (string, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("读取文件失败: %w", err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxCsvBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("读取文件失败: %w", err)
+	}
+	if len(b) > maxCsvBytes {
+		return "", fmt.Errorf("CSV 文件超过 50 MB")
+	}
+	if !utf8.Valid(b) {
+		return "", fmt.Errorf("请将 CSV 另存为 UTF-8 再导入")
 	}
 	return string(b), nil
 }
 
-// WriteTextFile 写入文本文件（CSV 同步/导出）
+// CsvVersion 检测 Excel 等外部工具的常见修改。缺失文件也有独立标识。
+func (a *App) CsvVersion(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "missing", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("请选择常规文件，不能写入目录或符号链接")
+	}
+	return fmt.Sprintf("%d-%d", info.ModTime().UnixNano(), info.Size()), nil
+}
+
+// WriteTextFile 保留原文件桥，用同目录临时文件替代直接截断。
 func (a *App) WriteTextFile(path string, content string) error {
+	_, err := a.WriteCsvIfUnchanged(path, content, "")
+	return err
+}
+
+// WriteCsvIfUnchanged 写入前和替换前均核对版本，失败时保留原文件。
+func (a *App) WriteCsvIfUnchanged(path, content, expected string) (string, error) {
+	a.fileMu.Lock()
+	defer a.fileMu.Unlock()
 	if strings.TrimSpace(path) == "" {
-		return fmt.Errorf("文件路径为空")
+		return "", fmt.Errorf("文件路径为空")
 	}
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		return fmt.Errorf("写入文件失败: %w", err)
+	if len(content) > maxCsvBytes {
+		return "", fmt.Errorf("CSV 文件超过 50 MB")
 	}
-	return nil
+	version, err := a.CsvVersion(path)
+	if err != nil {
+		return "", err
+	}
+	if expected != "" && version != expected {
+		return "", fmt.Errorf("文件已在外部更改，请重新核对")
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".wallet-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("创建临时文件失败: %w", err)
+	}
+	defer os.Remove(f.Name())
+	_, err = f.WriteString(content)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", fmt.Errorf("写入文件失败: %w", err)
+	}
+	if current, err := a.CsvVersion(path); err != nil || current != version {
+		return "", fmt.Errorf("写入期间文件已更改或无法读取，请重新核对")
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return "", fmt.Errorf("替换失败，请检查文件是否被占用: %w", err)
+	}
+	return a.CsvVersion(path)
 }
 
 // RevealInExplorer 在资源管理器中定位文件

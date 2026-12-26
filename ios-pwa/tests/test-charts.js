@@ -27,7 +27,7 @@ function renderChart(width, kind = 'bar', count = 27, supplied = {}) {
   const ui = window.WalletChart.setup(props,{emit:(...args)=>emitted.push(args)});
   ui.canvas.value={clientWidth:width}; ui.panel.value={offsetWidth:180}; ui.detailRows.value={scrollTop:90}; mounted();
   return {get option(){return option;}, ui, props, events, zrEvents, watchers, emitted,
-    zoom(start,end){zoom={start,end};events.datazoom();}};
+    zoom(start,end){zoom={start,end};if(option.dataZoom[0]) Object.assign(option.dataZoom[0],zoom);events.datazoom();}};
 }
 
 test('long bar and trend timelines keep their slider and visible selection range',()=>{
@@ -82,6 +82,21 @@ test('stack selection has exact totals, every category including zeros, and no d
   assert.equal(chart.ui.detail.value.title,'2026年3月'); assert.equal(chart.ui.detail.value.total,0);
   assert.equal(chart.option.series[0].data[0].itemStyle.opacity,0.4); assert.equal(chart.option.series[0].data[1].itemStyle.opacity,1);
   chart.zrEvents.click({offsetX:30,offsetY:230}); assert.equal(chart.ui.selected.value,1);
+});
+
+test('keyboard selection works, repeated visibility keeps layout and inherited names stay numeric',()=>{
+  const chart=renderChart(300,'bar',2,{groups:[{name:'constructor',color:'#3879df'}]});
+  const original = chart.option;
+  chart.watchers[1]();
+  assert.equal(chart.option, original);
+  chart.ui.move(1);
+  assert.equal(chart.ui.selected.value,0);
+  assert.equal(chart.ui.detail.value.items[0].value,0);
+  assert.equal(chart.option.series[0].data[0].value,0);
+  chart.ui.move(1);
+  assert.equal(chart.ui.selected.value,1);
+  chart.ui.move(-1);
+  assert.equal(chart.ui.selected.value,0);
 });
 
 test('changing category, period or user clears stale details, while hidden/visible preserves selection',()=>{

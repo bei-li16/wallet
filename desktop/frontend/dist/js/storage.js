@@ -14,6 +14,7 @@
     budget: 'wallet_budget',
     schemaVersion: 'wallet_schema_version',
     csvPath: 'wallet_csv_path',
+    csvVersion: 'wallet_csv_version',
     lastSync: 'wallet_last_sync_at',
     rev: 'wallet_expenses_rev',
     syncedRev: 'wallet_synced_rev'
@@ -28,58 +29,77 @@
     return window.go.main.App;
   }
 
-  /**
-   * 安全 JSON 读取：解析失败时把原始内容备份到 <key>_corrupt_<时间戳>，避免静默数据丢失
-   */
-  function safeGetJSON(key) {
+  function readJSON(key, valid) {
     const raw = localStorage.getItem(key);
-    if (raw == null) return { ok: false, value: null };
+    if (raw == null) return { value: null };
     try {
-      return { ok: true, value: JSON.parse(raw), raw };
-    } catch (e) {
-      console.error(`storage: ${key} 解析失败，已备份原始数据`, e);
-      try {
-        localStorage.setItem(`${key}_corrupt_${Date.now()}`, raw);
-      } catch (e2) {
-        console.error('storage: 脏数据备份失败', e2);
-      }
-      return { ok: false, value: null, corrupt: true };
+      const value = JSON.parse(raw);
+      if (valid(value)) return { value };
+    } catch { /* 保留损坏原文，避免覆盖 */ }
+    const backup = key + '_corrupt_' + Date.now();
+    try {
+      localStorage.setItem(backup, raw);
+      return { value: null, corrupt: true, backup };
+    } catch {
+      return { value: null, corrupt: true, backup: null };
     }
   }
 
-  function setJSON(key, value) {
-    localStorage.setItem(key, JSON.stringify(value));
+  function validLedger(rows) {
+    if (!Array.isArray(rows)) return false;
+    const ids = new Set();
+    let total = 0;
+    for (const e of rows) {
+      if (!e || !e.id || !['string', 'number'].includes(typeof e.id) || ids.has(String(e.id)) ||
+          typeof e.category !== 'string' || !e.category.trim() ||
+          (e.subcategory != null && typeof e.subcategory !== 'string') ||
+          (e.note != null && typeof e.note !== 'string') ||
+          !WalletCSV.validDate(e.date) || typeof e.amount !== 'number' || !WalletCSV.validAmount(e.amount)) return false;
+      ids.add(String(e.id));
+      total += WalletAggregate.cents(e.amount);
+    }
+    return total <= Number.MAX_SAFE_INTEGER && Math.round((total / 100) * 100) === total;
   }
-
-  // ---------- 业务数据 ----------
 
   function loadExpenses() {
-    const r = safeGetJSON(KEYS.expenses);
-    // 合法 JSON 但不是数组（结构异常）：同样备份原始内容，避免下次保存覆盖
-    if (r.value != null && !Array.isArray(r.value)) {
-      try {
-        localStorage.setItem(`${KEYS.expenses}_invalid_${Date.now()}`, r.raw);
-      } catch (e) {
-        console.error('storage: 异常结构数据备份失败', e);
-      }
-      return { list: [], corrupt: true };
-    }
-    return { list: Array.isArray(r.value) ? r.value : [], corrupt: !!r.corrupt };
+    const r = readJSON(KEYS.expenses, validLedger);
+    return { list: r.value || [], corrupt: !!r.corrupt, backup: r.backup };
   }
 
-  function saveExpenses(list) {
-    setJSON(KEYS.expenses, list);
-    localStorage.setItem(KEYS.schemaVersion, String(SCHEMA_VERSION));
+  // 先提交小型元数据，主账本最后一次写入。超配额时回滚元数据，原账本保持不变。
+  function transaction(entries) {
+    const undo = [];
+    try {
+      for (const [key, value] of entries) {
+        const previous = localStorage.getItem(key);
+        if (value == null) localStorage.removeItem(key);
+        else localStorage.setItem(key, String(value));
+        undo.push([key, previous]);
+      }
+    } catch (error) {
+      for (const [key, value] of undo.reverse()) {
+        if (value == null) localStorage.removeItem(key);
+        else localStorage.setItem(key, value);
+      }
+      throw error;
+    }
+  }
+
+  function saveExpenses(list, expected = getRev()) {
+    if (expected !== getRev()) throw new Error('账本已在其他窗口更新，请重新打开');
+    const revision = expected + 1;
+    transaction([[KEYS.schemaVersion, SCHEMA_VERSION], [KEYS.rev, revision],
+      [KEYS.expenses, JSON.stringify(list)]]);
+    return revision;
   }
 
   function loadSubcategories() {
-    const r = safeGetJSON(KEYS.subcategories);
-    const value = r.value && typeof r.value === 'object' && !Array.isArray(r.value) ? r.value : null;
-    return { value, corrupt: !!r.corrupt };
+    return readJSON(KEYS.subcategories, value => value && typeof value === 'object' && !Array.isArray(value) &&
+      Object.values(value).every(items => Array.isArray(items) && items.every(x => typeof x === 'string')));
   }
 
   function saveSubcategories(obj) {
-    setJSON(KEYS.subcategories, obj);
+    localStorage.setItem(KEYS.subcategories, JSON.stringify(obj));
   }
 
   function loadBudget() {
@@ -96,20 +116,16 @@
     return localStorage.getItem(KEYS.csvPath) || '';
   }
 
-  function setCsvPath(path) {
-    if (path) {
-      localStorage.setItem(KEYS.csvPath, path);
-    } else {
-      localStorage.removeItem(KEYS.csvPath);
-    }
+  function disconnectCsv() {
+    transaction([[KEYS.csvPath, null], [KEYS.csvVersion, null], [KEYS.lastSync, null]]);
+  }
+
+  function getCsvVersion() {
+    return localStorage.getItem(KEYS.csvVersion) || '';
   }
 
   function getLastSyncAt() {
     return parseInt(localStorage.getItem(KEYS.lastSync)) || 0;
-  }
-
-  function setLastSyncAt(ts) {
-    localStorage.setItem(KEYS.lastSync, String(ts));
   }
 
   // ---------- 手动同步的脏状态跟踪 ----------
@@ -120,18 +136,14 @@
     return parseInt(localStorage.getItem(KEYS.rev)) || 0;
   }
 
-  function bumpRev() {
-    const r = getRev() + 1;
-    localStorage.setItem(KEYS.rev, String(r));
-    return r;
-  }
-
   function getSyncedRev() {
     return parseInt(localStorage.getItem(KEYS.syncedRev)) || 0;
   }
 
-  function markSynced() {
-    localStorage.setItem(KEYS.syncedRev, String(getRev()));
+  function markSynced(path, version, revision, time) {
+    if (revision !== getRev()) throw new Error('写盘期间账本已更新，请再次同步');
+    transaction([[KEYS.csvPath, path], [KEYS.csvVersion, version], [KEYS.lastSync, time],
+      [KEYS.syncedRev, revision]]);
   }
 
   // ---------- 桌面文件桥（Wails 绑定） ----------
@@ -192,11 +204,10 @@
     loadBudget,
     saveBudget,
     getCsvPath,
-    setCsvPath,
+    disconnectCsv,
+    getCsvVersion,
     getLastSyncAt,
-    setLastSyncAt,
     getRev,
-    bumpRev,
     getSyncedRev,
     markSynced,
     pickSavePath,

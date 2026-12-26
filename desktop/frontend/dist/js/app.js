@@ -5,7 +5,7 @@
  * 周报/月报/年报/总报（柱状/饼图 + 下钻 + 上期对比）、趋势（折线 + 占比环）。
  *
  * 相对原版的修复与增强：
- * - CSV 同步路径持久化，配置一次后静默自动同步（原版每次启动都要重选文件）
+ * - CSV 同步路径持久化，手动确认后写入（原版每次启动都要重选文件）
  * - localStorage 脏数据先备份再降级（原版解析失败会静默清空）
  * - alert/confirm 替换为应用内 Toast / 确认弹窗
  * - "全选"覆盖当前筛选的全部记录（原版只选最近 20 条）
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  const { createApp, ref, computed, watch, onMounted, onUnmounted, nextTick } = Vue;
+  const { createApp, ref, shallowRef, computed, watch, onMounted, onUnmounted, nextTick } = Vue;
 
   const TOTAL_KEY = '总消费';
 
@@ -63,7 +63,7 @@
     setup() {
       // ---------- 基础状态 ----------
       const currentTab = ref('home');
-      const expenses = ref([]);
+      const expenses = shallowRef([]);
       const subcategories = ref({ ...DEFAULT_SUBCATEGORIES });
       const budget = ref(0);
       const loaded = ref(false);
@@ -143,6 +143,7 @@
 
       // ---------- 确认弹窗 ----------
       function confirmDialog(opts) {
+        if (confirmModal.value) return Promise.resolve(false);
         return new Promise((resolve) => {
           confirmModal.value = {
             title: opts.title || '确认',
@@ -170,7 +171,7 @@
       }
 
       function formatDate(date) {
-        return dayjs(date).format('MM-DD');
+        return date;
       }
 
       function getCategoryIcon(category) {
@@ -182,166 +183,164 @@
       }
 
       // ---------- 数据加载 / 保存 ----------
+      const storageError = ref('');
+      const readingFile = ref(false);
+      let dirtyChain = Promise.resolve();
+
       function loadData() {
-        const exp = WalletStorage.loadExpenses();
-        expenses.value = exp.list;
-        if (exp.corrupt) {
-          toast('消费数据文件损坏，原始内容已备份，请通过 CSV 导入恢复', 'error', { duration: 8000 });
+        try {
+          const exp = WalletStorage.loadExpenses();
+          expenses.value = exp.list;
+          const subs = WalletStorage.loadSubcategories();
+          if (subs.value) subcategories.value = { ...DEFAULT_SUBCATEGORIES, ...subs.value };
+          if (exp.corrupt || subs.corrupt) {
+            const problem = exp.corrupt ? exp : subs;
+            storageError.value = (exp.corrupt ? '账本' : '子类别') + '数据异常，已停止写入。' +
+              (problem.backup ? '原文已在本地备份，请先核对。' : '未能另存备份，原文仍保留。');
+          }
+          budget.value = WalletStorage.loadBudget();
+          csvPath.value = WalletStorage.getCsvPath();
+          lastSyncAt.value = WalletStorage.getLastSyncAt();
+          rev.value = WalletStorage.getRev();
+          syncedRev.value = WalletStorage.getSyncedRev();
+          pushDirtyToShell();
+        } catch {
+          storageError.value = '无法读取本地存储，已停止写入。请检查系统权限和磁盘空间。';
         }
-
-        const subs = WalletStorage.loadSubcategories();
-        if (subs.value) {
-          subcategories.value = subs.value;
-        }
-        if (subs.corrupt) {
-          toast('子类别数据损坏，已恢复默认并备份', 'error', { duration: 8000 });
-        }
-
-        budget.value = WalletStorage.loadBudget();
-        csvPath.value = WalletStorage.getCsvPath();
-        lastSyncAt.value = WalletStorage.getLastSyncAt();
-        rev.value = WalletStorage.getRev();
-        syncedRev.value = WalletStorage.getSyncedRev();
-        pushDirtyToShell();
         loaded.value = true;
       }
 
-      function saveExpenses() {
-        // 只写本地存储并标记脏；CSV 由用户点击「同步」时写入
-        WalletStorage.saveExpenses(expenses.value);
-        rev.value = WalletStorage.bumpRev();
-        pushDirtyToShell();
-      }
-
-      /** 把脏状态同步给桌面壳（用于退出拦截）；未配置同步文件时无需拦截 */
-      function pushDirtyToShell() {
-        if (WalletStorage.isDesktop()) {
-          const needsAsk = dirty.value && !!csvPath.value;
-          window.go.main.App.SetUnsynced(needsAsk).catch(() => {});
+      function saveExpenses(next) {
+        if (storageError.value) return false;
+        try {
+          let sum = 0;
+          for (const e of next) sum += WalletAggregate.cents(e.amount);
+          if (!Number.isSafeInteger(sum) || Math.round(sum / 100 * 100) !== sum) {
+            throw new Error('总金额超出精确到分的范围');
+          }
+          rev.value = WalletStorage.saveExpenses(next, rev.value);
+          expenses.value = next;
+          pushDirtyToShell();
+          return true;
+        } catch (error) {
+          toast(error.name === 'QuotaExceededError' ? '存储空间不足，未保存。请先导出备份。' : '保存失败，原账本未变更。' + error.message, 'error');
+          return false;
         }
       }
 
-      function saveSubcategories() {
-        WalletStorage.saveSubcategories(subcategories.value);
+      function pushDirtyToShell() {
+        if (!WalletStorage.isDesktop()) return;
+        const needsAsk = dirty.value && !!csvPath.value;
+        dirtyChain = dirtyChain.then(() => window.go.main.App.SetUnsynced(needsAsk))
+          .catch(() => toast('更新退出提醒失败，请手动检查同步状态', 'error'));
+      }
+
+      function updateSubcategories(cat, subs) {
+        const next = { ...subcategories.value, [cat]: subs };
+        if (storageError.value) return false;
+        try {
+          WalletStorage.saveSubcategories(next);
+          subcategories.value = next;
+          return true;
+        } catch {
+          toast('未能保存子类别，请检查本地空间', 'error');
+          return false;
+        }
       }
 
       // ---------- CSV 同步（手动触发） ----------
       const csvConnected = computed(() => !!csvPath.value);
+      const fileBusy = computed(() => csvSyncing.value || readingFile.value);
+      const exitModal = ref(false);
 
-      // 串行化写盘：连续点击同步时避免并发写同一文件造成内容交错
-      let syncChain = Promise.resolve(true);
-
-      function autoSyncCSV() {
-        if (!WalletStorage.isDesktop() || !csvPath.value) return Promise.resolve(true);
-        syncChain = syncChain.then(async () => {
-          csvSyncing.value = true;
-          try {
-            const content = WalletCSV.buildCSVContent(expenses.value);
-            await WalletStorage.writeTextFile(csvPath.value, content);
-            lastSyncAt.value = Date.now();
-            WalletStorage.setLastSyncAt(lastSyncAt.value);
-            WalletStorage.markSynced();
-            syncedRev.value = rev.value;
-            pushDirtyToShell();
-            return true;
-          } catch (e) {
-            console.error('CSV sync failed:', e);
-            toast('CSV 同步失败：' + e, 'error');
-            return false;
-          } finally {
-            csvSyncing.value = false;
+      async function syncFile(path) {
+        if (fileBusy.value || storageError.value || !path) return false;
+        csvSyncing.value = true;
+        try {
+          const version = await window.go.main.App.CsvVersion(path);
+          const expected = path === csvPath.value ? WalletStorage.getCsvVersion() : '';
+          if (version !== expected && version !== 'missing') {
+            const yes = await confirmDialog({
+              title: expected ? '同步文件已在外部更改' : '确认覆盖现有文件',
+              message: '将用本地账本完整替换 ' + path + '。如需保留其中的其他记录，请取消并先导入或选择新文件。',
+              confirmText: '覆盖文件', danger: true
+            });
+            if (!yes) return false;
           }
-        });
-        return syncChain;
+          const revision = rev.value;
+          if (revision !== WalletStorage.getRev()) throw new Error('账本已在其他窗口更新，请重新打开');
+          const content = WalletCSV.buildCSVContent(expenses.value);
+          const written = await window.go.main.App.WriteCsvIfUnchanged(path, content, version);
+          const now = Date.now();
+          WalletStorage.markSynced(path, written, revision, now);
+          csvPath.value = path;
+          lastSyncAt.value = now;
+          syncedRev.value = revision;
+          pushDirtyToShell();
+          return true;
+        } catch (e) {
+          toast('CSV 同步未完成。' + e, 'error');
+          return false;
+        } finally {
+          csvSyncing.value = false;
+        }
       }
 
       async function configureCsv() {
+        if (fileBusy.value || storageError.value) return;
         if (!WalletStorage.isDesktop()) {
-          toast('浏览器模式不支持自动同步，请使用导出/导入 CSV', 'info');
+          toast('浏览器模式请使用导出或导入 CSV', 'info');
           return;
         }
+        let path;
+        readingFile.value = true;
         try {
-          let suggested = csvPath.value;
-          if (!suggested) {
-            suggested = await WalletStorage.defaultCsvPath();
-          }
-          const picked = await WalletStorage.pickSavePath(
-            (suggested || '').split(/[\\/]/).pop() || 'wallet-expenses.csv'
-          );
-          if (!picked) return;
-          csvPath.value = picked;
-          WalletStorage.setCsvPath(picked);
-          const ok = await autoSyncCSV();
-          if (ok) toast('已配置同步文件并完成首次写入；之后的改动需点击「同步」写入', 'success');
-        } catch (e) {
-          console.error('configure csv failed:', e);
+          const suggested = csvPath.value || await WalletStorage.defaultCsvPath();
+          path = await WalletStorage.pickSavePath(suggested.split(/[\\/]/).pop());
+        } catch (error) {
+          toast('选择文件失败。' + error, 'error');
+        } finally {
+          readingFile.value = false;
         }
-      }
-
-      async function connectCsv() {
-        if (!WalletStorage.isDesktop()) {
-          fileInput.value?.click();
-          return;
-        }
-        try {
-          const picked = await WalletStorage.pickOpenPath();
-          if (!picked) return;
-          const text = await WalletStorage.readTextFile(picked);
-          const { records, stats } = WalletCSV.parseCSV(text, new Set(expenses.value.map((e) => e.id)));
-          csvPath.value = picked;
-          WalletStorage.setCsvPath(picked);
-          mergeImported(records, stats);
-          await autoSyncCSV();
-        } catch (e) {
-          console.error('connect csv failed:', e);
-        }
+        if (path && await syncFile(path)) toast('同步文件已保存。之后请点击「同步」写入修改。', 'success');
       }
 
       async function disconnectCsv() {
+        if (fileBusy.value) return;
         const yes = await confirmDialog({
           title: '断开 CSV 同步',
-          message: '断开后将取消与该文件的关联，本地数据仍保留，可随时重新选择同步文件。确定断开？'
+          message: '断开后保留本地账本及现有文件。确定断开？'
         });
         if (!yes) return;
-        csvPath.value = '';
-        WalletStorage.setCsvPath('');
-        pushDirtyToShell();
-        toast('已断开 CSV 同步');
+        try {
+          WalletStorage.disconnectCsv();
+          csvPath.value = '';
+          lastSyncAt.value = 0;
+          pushDirtyToShell();
+          toast('已断开 CSV 同步');
+        } catch { toast('断开失败，请检查本地空间', 'error'); }
       }
 
       async function syncNow() {
-        if (!csvPath.value) {
-          configureCsv();
-          return;
-        }
-        const ok = await autoSyncCSV();
-        if (ok) toast('已同步到 CSV', 'success');
+        if (!csvPath.value) return configureCsv();
+        if (await syncFile(csvPath.value)) toast('已同步到 CSV', 'success');
       }
 
-      // ---------- 退出拦截（桌面壳 OnBeforeClose → ask-before-exit 事件） ----------
-      const exitModal = ref(false);
-
-      function resolveExit() {
-        if (WalletStorage.isDesktop()) {
-          window.go.main.App.ResolveExit();
-        }
-      }
-
-      /** 同步并退出；写盘失败则留在应用内并提示 */
       async function exitWithSync() {
+        if (fileBusy.value) return;
         exitModal.value = false;
-        const ok = await autoSyncCSV();
-        if (ok) resolveExit();
+        if (await syncFile(csvPath.value) && !dirty.value) window.go.main.App.ResolveExit();
       }
 
       function exitWithoutSync() {
+        if (fileBusy.value) return;
         exitModal.value = false;
-        resolveExit();
+        window.go.main.App.ResolveExit();
       }
 
       function openCsvFolder() {
         if (csvPath.value && WalletStorage.isDesktop()) {
-          WalletStorage.revealFolder(csvPath.value).catch(() => {});
+          WalletStorage.revealFolder(csvPath.value).catch(() => toast('无法打开所在文件夹', 'error'));
         }
       }
 
@@ -350,150 +349,127 @@
       }
 
       // ---------- 导入/导出 ----------
-      function mergeImported(records, stats) {
-        if (records.length > 0) {
-          expenses.value = [...expenses.value, ...records];
-          saveExpenses();
-        }
-        const parts = [`共 ${stats.total} 条`];
-        if (stats.successCount > 0) parts.push(`导入 ${stats.successCount} 条`);
-        if (stats.duplicateCount > 0) parts.push(`重复跳过 ${stats.duplicateCount} 条`);
-        if (stats.invalidCount > 0) parts.push(`无效 ${stats.invalidCount} 条`);
-        const type = stats.successCount > 0 ? 'success' : 'info';
-        if (stats.total === 0) {
-          toast('CSV 文件中没有可导入的记录', 'info');
-        } else {
-          toast(parts.join('，'), type, { duration: 5000 });
-        }
+      // 仅读取源文件。同步需从独立入口选择，导入错误、重复行和 ID 冲突均不会改写原文件。
+      function importText(text) {
+        const existing = new Set(expenses.value.map(x => String(x.id)));
+        const { records, stats, invalidHeader } = WalletCSV.parseCSV(text, existing);
+        if (invalidHeader) return toast('表头不符合 Wallet CSV 格式，未导入', 'error');
+        if (records.length && !saveExpenses([...expenses.value, ...records])) return;
+        toast(`导入 ${stats.successCount} 条，跳过重复 ID ${stats.duplicateCount} 条、无效 ${stats.invalidCount} 条。源文件未改动。`,
+          stats.invalidCount ? 'error' : 'info', { duration: 6000 });
       }
 
       async function manualExport() {
-        const filename = `expenses_${dayjs().format('YYYY-MM-DD')}.csv`;
-        const content = WalletCSV.buildCSVContent(expenses.value);
-        if (WalletStorage.isDesktop()) {
-          try {
+        if (fileBusy.value || storageError.value) return;
+        const filename = `expenses_${dayjs().format('YYYY-MM-DD_HHmmss')}.csv`;
+        readingFile.value = true;
+        try {
+          if (WalletStorage.isDesktop()) {
             const picked = await WalletStorage.pickSavePath(filename);
             if (!picked) return;
-            await WalletStorage.writeTextFile(picked, content);
-            toast('已导出：' + picked, 'success', { duration: 5000 });
-          } catch (e) {
-            console.error('export failed:', e);
+            const version = await window.go.main.App.CsvVersion(picked);
+            if (version !== 'missing' && !await confirmDialog({
+              title: '覆盖已有文件', message: '将覆盖 ' + picked, confirmText: '覆盖', danger: true
+            })) return;
+            await window.go.main.App.WriteCsvIfUnchanged(picked, WalletCSV.buildCSVContent(expenses.value), version);
+            toast('已导出：' + picked, 'success');
+          } else {
+            WalletStorage.downloadCSV(WalletCSV.buildCSVContent(expenses.value), filename);
           }
-        } else {
-          WalletStorage.downloadCSV(content, filename);
-          toast('已触发浏览器下载', 'success');
-        }
+        } catch (error) {
+          toast('导出失败。' + error, 'error');
+        } finally { readingFile.value = false; }
       }
 
-      function triggerCSVImport() {
-        if (WalletStorage.isDesktop()) {
-          connectCsv();
-        } else {
-          fileInput.value?.click();
-        }
+      async function triggerCSVImport() {
+        if (fileBusy.value || storageError.value) return;
+        if (!WalletStorage.isDesktop()) return fileInput.value?.click();
+        readingFile.value = true;
+        try {
+          const picked = await WalletStorage.pickOpenPath();
+          if (picked) importText(await WalletStorage.readTextFile(picked));
+        } catch (e) { toast('导入失败。' + e, 'error'); }
+        finally { readingFile.value = false; }
       }
 
-      function handleFileImport(e) {
+      async function handleFileImport(e) {
         const file = e.target.files[0];
-        if (!file) return;
-        if (file.size > 50 * 1024 * 1024) {
-          toast('文件过大，请选择小于 50MB 的 CSV 文件', 'error');
-          e.target.value = '';
-          return;
-        }
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          const { records, stats } = WalletCSV.parseCSV(
-            ev.target.result,
-            new Set(expenses.value.map((x) => x.id))
-          );
-          mergeImported(records, stats);
-        };
-        reader.readAsText(file);
         e.target.value = '';
+        if (!file || fileBusy.value || storageError.value) return;
+        if (file.size > 50 * 1024 * 1024) return toast('文件超过 50 MB', 'error');
+        readingFile.value = true;
+        try {
+          importText(new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()));
+        } catch { toast('请检查文件内容及 UTF-8 编码', 'error'); }
+        finally { readingFile.value = false; }
       }
 
       // ---------- 计算属性 ----------
+      const query = ref('');
+      const page = ref(1);
+      const PAGE_SIZE = 20;
+      const dates = ref({ start: '', end: '' });
+      const today = ref(dayjs().format('YYYY-MM-DD'));
+      const sorted = computed(() => [...expenses.value].sort((a,b) => a.date > b.date ? -1 : a.date < b.date ? 1 : 0));
       const currentSubcategories = computed(() => {
-        if (!expenseForm.value.category) return [];
-        return subcategories.value[expenseForm.value.category] || [];
+        const name = expenseForm.value.category;
+        const subs = subcategories.value[name];
+        const current = expenseForm.value.subcategory;
+        const values = Array.isArray(subs) ? subs : [];
+        return current && !values.includes(current) ? [...values, current] : values;
       });
 
       const filteredExpenses = computed(() => {
-        try {
-          if (!expenses.value || !Array.isArray(expenses.value)) return [];
-          return expenses.value.filter((e) => {
-            if (filterCategory.value && e.category !== filterCategory.value) return false;
-            if (filterSubcategory.value && e.subcategory !== filterSubcategory.value) return false;
-            return true;
-          });
-        } catch (e) {
-          console.error('filteredExpenses error:', e);
-          return [];
-        }
+        const cat = filterCategory.value, sub = filterSubcategory.value;
+        const term = query.value.trim().toLowerCase();
+        const { start, end } = dates.value;
+        if (!term && !cat && !sub && !start && !end) return sorted.value;
+        return sorted.value.filter(e =>
+          (!cat || e.category === cat) && (!sub || e.subcategory === sub) &&
+          (!start || e.date >= start) && (!end || e.date <= end) &&
+          (!term || [e.category, e.subcategory, e.note, e.date].some(x => x?.toLowerCase().includes(term)))
+        );
       });
-
+      const filterTotal = computed(() => WalletAggregate.sumAmounts(filteredExpenses.value));
+      const pageCount = computed(() => Math.max(1, Math.ceil(filteredExpenses.value.length / PAGE_SIZE)));
+      const filteredRecentExpenses = computed(() => filteredExpenses.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE));
       const availableFilterSubcategories = computed(() => {
-        try {
-          if (!filterCategory.value || !expenses.value || !Array.isArray(expenses.value)) return [];
-          return Array.from(
-            new Set(
-              expenses.value
-                .filter((e) => e.category === filterCategory.value && e.subcategory)
-                .map((e) => e.subcategory)
-            )
-          ).sort((a, b) => a.localeCompare(b, 'zh-CN'));
-        } catch (e) {
-          console.error('availableFilterSubcategories error:', e);
-          return [];
-        }
+        const cat = filterCategory.value;
+        if (!cat) return [];
+        const result = new Set();
+        for (const e of expenses.value) if (e.category === cat && e.subcategory) result.add(e.subcategory);
+        return Array.from(result).sort((a, b) => a.localeCompare(b, 'zh-CN'));
       });
 
-      const filteredRecentExpenses = computed(() => {
-        try {
-          if (!filteredExpenses.value || !Array.isArray(filteredExpenses.value)) return [];
-          return [...filteredExpenses.value]
-            .sort((a, b) => new Date(b.date) - new Date(a.date))
-            .slice(0, 20);
-        } catch (e) {
-          console.error('filteredRecentExpenses error:', e);
-          return [];
-        }
-      });
+      function clearFilters() {
+        filterCategory.value = filterSubcategory.value = null;
+        query.value = '';
+        dates.value = { start: '', end: '' };
+      }
 
-      const todayTotal = computed(() => {
-        const today = dayjs().format('YYYY-MM-DD');
-        return WalletAggregate.round2(
-          expenses.value.filter((e) => e.date === today).reduce((sum, e) => sum + e.amount, 0)
-        );
-      });
+      function turnPage(delta) {
+        page.value = Math.min(pageCount.value, Math.max(1, page.value + delta));
+        document.querySelector('.ledger')?.scrollIntoView({ block: 'start' });
+      }
 
-      const weekTotal = computed(() => {
+      const totals = computed(() => {
+        const day = today.value, month = day.slice(0, 7), year = day.slice(0, 4);
         const { start, end } = WalletPeriods.getPeriodRange('week', '');
-        const s = start.format('YYYY-MM-DD');
-        const e = end.format('YYYY-MM-DD');
-        return WalletAggregate.round2(
-          expenses.value.filter((x) => x.date >= s && x.date <= e).reduce((sum, x) => sum + x.amount, 0)
-        );
+        const first = start.format('YYYY-MM-DD'), last = end.format('YYYY-MM-DD');
+        let d = 0, w = 0, m = 0, y = 0;
+        for (const row of expenses.value) {
+          const n = WalletAggregate.cents(row.amount);
+          if (row.date === day) d += n;
+          if (row.date >= first && row.date <= last) w += n;
+          if (row.date.startsWith(month)) m += n;
+          if (row.date.startsWith(year)) y += n;
+        }
+        return { d: d / 100, w: w / 100, m: m / 100, y: y / 100 };
       });
-
-      const currentMonthTotal = computed(() => {
-        const { start, end } = WalletPeriods.getPeriodRange('month', '');
-        const s = start.format('YYYY-MM-DD');
-        const e = end.format('YYYY-MM-DD');
-        return WalletAggregate.round2(
-          expenses.value.filter((x) => x.date >= s && x.date <= e).reduce((sum, x) => sum + x.amount, 0)
-        );
-      });
-
-      const yearTotal = computed(() => {
-        const year = dayjs().year();
-        return WalletAggregate.round2(
-          expenses.value
-            .filter((e) => dayjs(e.date).year() === year)
-            .reduce((sum, e) => sum + e.amount, 0)
-        );
-      });
+      const todayTotal = computed(() => totals.value.d);
+      const weekTotal = computed(() => totals.value.w);
+      const currentMonthTotal = computed(() => totals.value.m);
+      const yearTotal = computed(() => totals.value.y);
 
       const budgetProgress = computed(() => {
         if (budget.value <= 0) return 0;
@@ -512,74 +488,51 @@
         return labels[reportPeriod.value] || '';
       });
 
-      function filterByPeriodAndCategory(startStr, endStr) {
-        return expenses.value
-          .filter((exp) => {
-            if (exp.date >= startStr && exp.date <= endStr) {
-              if (reportCategory.value !== TOTAL_KEY) {
-                return exp.category === reportCategory.value;
-              }
-              return true;
-            }
-            return false;
-          })
-          .reduce((sum, exp) => sum + exp.amount, 0);
-      }
-
-      const currentPeriodTotal = computed(() => {
-        if (reportPeriod.value === 'all') {
-          return WalletAggregate.round2(expenses.value.reduce((sum, e) => sum + e.amount, 0));
-        }
-        const { start, end } = WalletPeriods.getPeriodRange(reportPeriod.value, reportSpecificPeriod.value);
-        return WalletAggregate.round2(
-          filterByPeriodAndCategory(start.format('YYYY-MM-DD'), end.format('YYYY-MM-DD'))
-        );
+      const reportRows = computed(() => {
+        const cat = reportCategory.value;
+        const period = reportPeriod.value;
+        const now = today.value;
+        const range = period === 'all' ? null : WalletPeriods.getPeriodRange(period, reportSpecificPeriod.value);
+        const start = range?.start.format('YYYY-MM-DD'), end = range?.end.format('YYYY-MM-DD');
+        if (cat === TOTAL_KEY && !range) return expenses.value;
+        return expenses.value.filter(e => (cat === TOTAL_KEY || e.category === cat) &&
+          (!range || (e.date >= start && e.date <= end)));
       });
-
+      const currentPeriodTotal = computed(() => WalletAggregate.sumAmounts(reportRows.value));
       const prevPeriodTotal = computed(() => {
-        if (reportPeriod.value === 'all') return 0;
-        const r = WalletPeriods.getPrevPeriodRange(reportPeriod.value, reportSpecificPeriod.value);
-        if (!r) return 0;
-        return WalletAggregate.round2(
-          filterByPeriodAndCategory(r.start.format('YYYY-MM-DD'), r.end.format('YYYY-MM-DD'))
-        );
+        const now = today.value;
+        const range = WalletPeriods.getPrevPeriodRange(reportPeriod.value, reportSpecificPeriod.value);
+        if (!range) return 0;
+        const first = range.start.format('YYYY-MM-DD'), last = range.end.format('YYYY-MM-DD');
+        const cat = reportCategory.value;
+        return WalletAggregate.sumAmounts(expenses.value.filter(e =>
+          e.date >= first && e.date <= last && (cat === TOTAL_KEY || e.category === cat)));
       });
-
-      const periodChange = computed(() => {
-        if (prevPeriodTotal.value === 0) return 0;
-        return (
-          Math.round(
-            ((currentPeriodTotal.value - prevPeriodTotal.value) / prevPeriodTotal.value) * 1000
-          ) / 10
-        );
-      });
-
+      const periodChange = computed(() => prevPeriodTotal.value === 0 ? null :
+        (currentPeriodTotal.value / prevPeriodTotal.value - 1) * 100);
       const availablePeriods = computed(() => {
-        try {
-          if (reportPeriod.value === 'all') return [];
-          if (!expenses.value || !Array.isArray(expenses.value) || !expenses.value.length) return [];
-          return WalletPeriods.getAvailablePeriods(
-            expenses.value.map((e) => e.date),
-            reportPeriod.value
-          );
-        } catch (e) {
-          console.error('availablePeriods error:', e);
-          return [];
+        const now = today.value;
+        return reportPeriod.value === 'all' ? [] : WalletPeriods.getAvailablePeriods(
+          expenses.value.map(e => e.date), reportPeriod.value
+        );
+      });
+      const specificPeriodLabel = computed(() =>
+        WalletPeriods.getSpecificPeriodLabel(reportSpecificPeriod.value, reportPeriod.value));
+      const expanded = ref('');
+      const detailPage = ref(1);
+      const pieData = computed(() => WalletAggregate.getCategoryPieData(
+        reportRows.value, categories, subcategories.value, reportCategory.value));
+      const details = computed(() => expanded.value ?
+        reportRows.value.filter(e => WalletAggregate.keyFor(e, reportCategory.value) === expanded.value)
+          .sort((a,b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0) : []);
+      const detailRows = computed(() => details.value.slice((detailPage.value - 1) * PAGE_SIZE, detailPage.value * PAGE_SIZE));
+      function drill(name) {
+        if (reportCategory.value === TOTAL_KEY) reportCategory.value = name;
+        else {
+          expanded.value = expanded.value === name ? '' : name;
+          detailPage.value = 1;
         }
-      });
-
-      const hasAvailablePeriods = computed(() => {
-        return Array.isArray(availablePeriods.value) && availablePeriods.value.length > 0;
-      });
-
-      const specificPeriodLabel = computed(() => {
-        return WalletPeriods.getSpecificPeriodLabel(reportSpecificPeriod.value, reportPeriod.value);
-      });
-
-      const totalAllExpenses = computed(() => {
-        if (!expenses.value) return 0;
-        return WalletAggregate.round2(expenses.value.reduce((sum, e) => sum + e.amount, 0));
-      });
+      }
 
       // ---------- 记一笔 / 编辑 ----------
       function selectCategory(name) {
@@ -588,83 +541,43 @@
         showCustomSubcategory.value = false;
       }
 
+      let returnTab = 'home';
       function switchTab(tab) {
+        if (tab === currentTab.value) return;
         currentTab.value = tab;
         nextTick(() => {
-          if (tab === 'report') renderReportCharts();
-          else if (tab === 'trend') renderTrendCharts();
+          if (tab === 'add') document.querySelector('#amount')?.focus();
         });
-      }
-
-      function rememberCustomSubcategory() {
-        if (showCustomSubcategory.value && customSubcategory.value) {
-          const cat = expenseForm.value.category;
-          if (!subcategories.value[cat]) subcategories.value[cat] = [];
-          if (!subcategories.value[cat].includes(customSubcategory.value)) {
-            subcategories.value[cat].push(customSubcategory.value);
-            saveSubcategories();
-          }
-        }
       }
 
       function saveExpense() {
         const f = expenseForm.value;
-        if (!f.date || !f.amount || !f.category || !f.subcategory) {
-          toast('请填写完整信息', 'error');
-          return;
-        }
+        if (showCustomSubcategory.value && customSubcategory.value.trim() && !confirmAddSubcategory()) return;
+        if (!f.category || (!f.subcategory && !editingId.value)) return toast('请选择主类别和子类别', 'error');
+        if (!WalletCSV.validAmount(f.amount)) return toast('请输入大于零且最多两位小数的金额', 'error');
+        if (!WalletCSV.validDate(f.date)) return toast('请输入有效日期', 'error');
         const amount = Number(f.amount);
-        if (isNaN(amount) || amount <= 0) {
-          toast('金额必须大于 0', 'error');
-          return;
-        }
-        if (!dayjs(f.date).isValid()) {
-          toast('日期格式不正确', 'error');
-          return;
-        }
-
-        const subcategory =
-          showCustomSubcategory.value && customSubcategory.value
-            ? customSubcategory.value
-            : f.subcategory;
-
+        const now = Date.now();
         if (editingId.value) {
-          // 编辑模式：保存后回首页列表
-          const index = expenses.value.findIndex((e) => e.id === editingId.value);
-          if (index !== -1) {
-            expenses.value[index] = {
-              ...expenses.value[index],
-              ...f,
-              amount,
-              subcategory,
-              updatedAt: Date.now()
-            };
-            rememberCustomSubcategory();
-          }
-          editingId.value = null;
-          saveExpenses();
-          resetForm();
+          const index = expenses.value.findIndex(e => e.id === editingId.value);
+          if (index < 0) return toast('此记录已被删除，请取消编辑', 'error');
+          const next = expenses.value.slice();
+          next[index] = { ...next[index], ...f, amount, updatedAt: now };
+          if (!saveExpenses(next)) return;
+          cancelEdit();
           toast('修改已保存', 'success');
-          currentTab.value = 'home';
         } else {
-          // 新增模式：留在记一笔页并重置表单，便于连续记账；首页列表自动更新
-          expenses.value.push({
-            id: generateId(),
-            ...f,
-            amount,
-            subcategory,
-            createdAt: Date.now(),
-            updatedAt: Date.now()
-          });
-          rememberCustomSubcategory();
-          saveExpenses();
+          const record = { ...f, id: generateId(), amount, createdAt: now, updatedAt: now };
+          if (!saveExpenses([...expenses.value, record])) return;
           resetForm();
           toast('已添加记录，可继续记下一笔', 'success');
+          nextTick(() => document.querySelector('#amount')?.focus());
         }
       }
 
       function editExpense(expense) {
         if (batchMode.value) return;
+        returnTab = currentTab.value;
         editingId.value = expense.id;
         expenseForm.value = {
           date: expense.date,
@@ -675,7 +588,7 @@
         };
         showCustomSubcategory.value = false;
         customSubcategory.value = '';
-        currentTab.value = 'add';
+        switchTab('add');
       }
 
       /** 删除后允许 Toast 内撤销 */
@@ -683,8 +596,9 @@
         toast(`已删除 ${noun}`, 'info', {
           actionLabel: '撤销',
           onAction: () => {
-            expenses.value = [...expenses.value, ...records];
-            saveExpenses();
+            const ids = new Set(expenses.value.map(x => String(x.id)));
+            if (records.some(x => ids.has(String(x.id)))) return toast('存在重复 ID，未执行撤销', 'error');
+            if (!saveExpenses([...expenses.value, ...records])) return;
             toast('已恢复', 'success');
           }
         });
@@ -702,8 +616,8 @@
           danger: true
         });
         if (!yes) return false;
-        expenses.value = expenses.value.filter((e) => e.id !== id);
-        saveExpenses();
+        if (!saveExpenses(expenses.value.filter(e => e.id !== id))) return false;
+        selectedExpenses.value = selectedExpenses.value.filter(x => x !== id);
         stashForUndo([record], '1 条记录');
         return true;
       }
@@ -721,7 +635,7 @@
       function cancelEdit() {
         editingId.value = null;
         resetForm();
-        currentTab.value = 'home';
+        switchTab(returnTab);
       }
 
       function resetForm() {
@@ -759,9 +673,10 @@
           danger: true
         });
         if (!yes) return;
-        const removed = expenses.value.filter((e) => selectedExpenses.value.includes(e.id));
-        expenses.value = expenses.value.filter((e) => !selectedExpenses.value.includes(e.id));
-        saveExpenses();
+        const ids = new Set(selectedExpenses.value);
+        const removed = [], kept = [];
+        for (const e of expenses.value) (ids.has(e.id) ? removed : kept).push(e);
+        if (!saveExpenses(kept)) return;
         exitBatchMode();
         stashForUndo(removed, `${count} 条记录`);
       }
@@ -792,7 +707,7 @@
       function selectAllInFilter() {
         selectedExpenses.value = filteredExpenses.value.map((e) => e.id);
         if (filteredExpenses.value.length > filteredRecentExpenses.value.length) {
-          toast(`已选择全部 ${filteredExpenses.value.length} 条（列表仅显示最近 20 条）`, 'info');
+          toast(`已选择全部 ${filteredExpenses.value.length} 条（每页显示 20 条）`, 'info');
         }
       }
 
@@ -817,7 +732,9 @@
       });
 
       // 筛选变化时，剔除已不可见的选中项
-      watch([filterCategory, filterSubcategory], () => {
+      watch(pageCount, count => { page.value = Math.min(page.value, count); });
+      watch([filterCategory, filterSubcategory, query, () => dates.value.start, () => dates.value.end], () => {
+        page.value = 1;
         if (!batchMode.value) return;
         const visibleIds = new Set(filteredExpenses.value.map((e) => e.id));
         selectedExpenses.value = selectedExpenses.value.filter((id) => visibleIds.has(id));
@@ -842,167 +759,133 @@
         const subs = subcategories.value[mainCat];
         const index = subs.indexOf(sub);
         if (index > -1) {
-          subs.splice(index, 1);
-          saveSubcategories();
+          if (updateSubcategories(mainCat, subs.filter(s => s !== sub)) &&
+              expenseForm.value.category === mainCat && expenseForm.value.subcategory === sub) {
+            expenseForm.value.subcategory = '';
+          }
         }
       }
 
       function confirmAddSubcategory() {
         const sub = customSubcategory.value.trim();
-        if (!sub) return;
         const mainCat = expenseForm.value.category;
-        if (!subcategories.value[mainCat]) {
-          subcategories.value[mainCat] = [];
-        }
-        if (!subcategories.value[mainCat].includes(sub)) {
-          subcategories.value[mainCat].push(sub);
-          saveSubcategories();
-        }
+        if (!mainCat || !sub) return false;
+        const current = subcategories.value[mainCat];
+        const list = Array.isArray(current) ? current : [];
+        if (!list.includes(sub) && !updateSubcategories(mainCat, [...list, sub])) return false;
         expenseForm.value.subcategory = sub;
         customSubcategory.value = '';
         showCustomSubcategory.value = false;
+        return true;
       }
 
-      // ---------- 预算 ----------
       function saveBudget() {
-        WalletStorage.saveBudget(budget.value);
-      }
-
-      // ---------- 报表图表 ----------
-      function getFilteredExpensesByPeriod() {
-        if (reportPeriod.value === 'all') {
-          return expenses.value;
-        }
-        const { start, end } = WalletPeriods.getPeriodRange(
-          reportPeriod.value,
-          reportSpecificPeriod.value
-        );
-        const s = start.format('YYYY-MM-DD');
-        const e = end.format('YYYY-MM-DD');
-        return expenses.value.filter((exp) => exp.date >= s && exp.date <= e);
-      }
-
-      function renderReportCharts() {
-        if (reportChartType.value === 'bar') {
-          charts.dispose('pieChart');
-          let chartData;
-          let xAxisLabels;
-          if (reportPeriod.value === 'all') {
-            chartData = WalletAggregate.getAllTimeChartData(
-              expenses.value,
-              categories,
-              subcategories.value,
-              reportCategory.value,
-              reportGranularity.value
-            );
-            xAxisLabels = chartData.labels;
-          } else {
-            chartData = WalletAggregate.getChartDataForPeriod(
-              expenses.value,
-              categories,
-              subcategories.value,
-              reportCategory.value,
-              reportPeriod.value,
-              reportSpecificPeriod.value
-            );
-            const fmt = reportPeriod.value === 'year' ? 'YYYY/MM' : 'MM/DD';
-            xAxisLabels = chartData.labels.map((l) => dayjs(l).format(fmt));
+        try {
+          if (budget.value !== 0 && !WalletCSV.validAmount(budget.value)) {
+            budget.value = WalletStorage.loadBudget();
+            return toast('预算必须为非负金额且最多两位小数', 'error');
           }
-          // 柱状图与饼图行为一致：顶层点击柱条下钻到对应主类的子类别
-          const onBarClick =
-            reportCategory.value === TOTAL_KEY
-              ? (params) => {
-                  if (params.componentType !== 'series') return;
-                  const subs = subcategories.value[params.seriesName];
-                  if (subs && subs.length > 0) {
-                    reportCategory.value = params.seriesName;
-                  }
-                }
-              : null;
-          charts.render(
-            'barChart',
-            WalletCharts.barOption(chartData, xAxisLabels, reportPeriod.value !== 'year'),
-            onBarClick
-          );
+          WalletStorage.saveBudget(budget.value);
+          toast('已保存月预算', 'success');
+        } catch { toast('预算未保存，请检查存储空间', 'error'); }
+      }
+
+      // ---------- 报表和趋势 ----------
+      function drawReport() {
+        if (reportChartType.value === 'pie') {
+          charts.render('pieChart', WalletCharts.pieOption(pieData.value), p => drill(p.name));
         } else {
-          charts.dispose('barChart');
-          const pieData = WalletAggregate.getCategoryPieData(
-            getFilteredExpensesByPeriod(),
-            categories,
-            subcategories.value,
-            reportCategory.value
-          );
-          const onClick =
-            reportCategory.value === TOTAL_KEY
-              ? (params) => {
-                  const subs = subcategories.value[params.name];
-                  if (subs && subs.length > 0) {
-                    reportCategory.value = params.name;
-                  }
-                }
-              : null;
-          charts.render('pieChart', WalletCharts.pieOption(pieData), onClick);
+          const all = reportPeriod.value === 'all';
+          const data = all
+            ? WalletAggregate.getAllTimeChartData(expenses.value, categories, subcategories.value,
+                reportCategory.value, reportGranularity.value)
+            : WalletAggregate.getChartDataForPeriod(reportRows.value, categories, subcategories.value,
+                reportCategory.value, reportPeriod.value, reportSpecificPeriod.value);
+          const labels = all ? data.labels : data.labels.map(x =>
+            (reportPeriod.value === 'year' ? x : x.slice(5)).replace('-', '/'));
+          charts.render('barChart', WalletCharts.barOption(data, labels, reportPeriod.value !== 'year'),
+            p => { if (p.componentType === 'series') drill(p.seriesName); });
         }
       }
 
-      // ---------- 趋势图表 ----------
-      function renderTrendLine() {
-        const { labels, data } = WalletAggregate.getTrendData(expenses.value, trendGranularity.value);
-        charts.render('trendChart', WalletCharts.trendOption(labels, data));
+      watch(reportPeriod, () => { reportSpecificPeriod.value = ''; }, { flush: 'sync' });
+      watch([reportPeriod, reportSpecificPeriod, reportCategory], () => { expanded.value = ''; });
+      watch(details, rows => {
+        detailPage.value = Math.max(1, Math.min(detailPage.value, Math.ceil(rows.length / PAGE_SIZE)));
+        if (!rows.length) expanded.value = '';
+      });
+      // 每个图表保留最后一次有效输入。隐藏时不重绘，返回时保留图例和缩放。
+      const rendered = new Map();
+      function drawOnce(key, inputs, draw) {
+        const prev = rendered.get(key);
+        if (prev && inputs.every((v, i) => v === prev[i])) return;
+        draw();
+        rendered.set(key, inputs);
+      }
+      function refreshCharts() {
+        if (document.hidden) return;
+        const inputs = [rev.value, today.value];
+        if (currentTab.value === 'report') {
+          drawOnce(reportChartType.value, inputs.concat(reportCategory.value, reportPeriod.value,
+            reportSpecificPeriod.value, reportGranularity.value, subcategories.value), drawReport);
+        } else if (currentTab.value === 'trend') {
+          drawOnce('trend', inputs.concat(trendGranularity.value), () => {
+            const { labels, data } = WalletAggregate.getTrendData(expenses.value, trendGranularity.value);
+            charts.render('trendChart', WalletCharts.trendOption(labels, data));
+          });
+          drawOnce('year', inputs, () => {
+            const data = WalletAggregate.getYearPieData(expenses.value, categories);
+            charts.render('categoryChart', WalletCharts.pieOption(data));
+          });
+        }
       }
 
-      function renderCategoryRing() {
-        const pieData = WalletAggregate.getYearPieData(expenses.value, categories);
-        charts.render('categoryChart', WalletCharts.pieOption(pieData));
+      watch([currentTab, rev, today, reportPeriod, reportChartType, reportCategory, reportGranularity,
+        reportSpecificPeriod, trendGranularity, subcategories], refreshCharts, { flush: 'post' });
+
+      let midnight;
+      function resume() {
+        clearTimeout(midnight);
+        if (document.hidden) return;
+        today.value = dayjs().format('YYYY-MM-DD');
+        midnight = setTimeout(resume, dayjs().add(1, 'day').startOf('day').diff(dayjs()) + 50);
+        nextTick(refreshCharts);
       }
 
-      function renderTrendCharts() {
-        renderTrendLine();
-        renderCategoryRing();
+      function keydown(e) {
+        if (e.key === 'Escape') {
+          if (exitModal.value) exitModal.value = false;
+          else if (confirmModal.value) modalAnswer(false);
+        }
       }
-
-      // ---------- Watchers ----------
-      watch(reportPeriod, () => {
-        reportSpecificPeriod.value = '';
+      let previousFocus;
+      watch(() => !!confirmModal.value || exitModal.value, open => {
+        if (open) previousFocus = document.activeElement;
+        nextTick(() => {
+          const target = open ? document.querySelector('.modal button') : previousFocus;
+          target?.focus({ preventScroll: true });
+        });
       });
 
-      watch(
-        [reportPeriod, reportChartType, reportCategory, reportGranularity, reportSpecificPeriod],
-        () => {
-          if (currentTab.value === 'report') {
-            nextTick(() => renderReportCharts());
-          }
-        }
-      );
-
-      watch(trendGranularity, () => {
-        if (currentTab.value === 'trend') {
-          nextTick(() => renderTrendLine());
-        }
-      });
-
-      watch(
-        expenses,
-        () => {
-          if (currentTab.value === 'trend') {
-            nextTick(() => renderCategoryRing());
-          }
-        },
-        { deep: true }
-      );
-
-      // ---------- 生命周期 ----------
+      let stopExit;
       onMounted(() => {
         loadData();
-        // 桌面壳关闭窗口时若有未同步修改，会发来 ask-before-exit 事件
-        if (WalletStorage.isDesktop() && window.runtime && window.runtime.EventsOn) {
-          window.runtime.EventsOn('ask-before-exit', () => {
-            exitModal.value = true;
+        resume();
+        document.addEventListener('visibilitychange', resume);
+        document.addEventListener('keydown', keydown);
+        if (WalletStorage.isDesktop() && window.runtime?.EventsOn) {
+          stopExit = window.runtime.EventsOn('ask-before-exit', () => {
+            if (!confirmModal.value && !fileBusy.value) exitModal.value = true;
           });
         }
       });
 
       onUnmounted(() => {
+        clearTimeout(midnight);
+        document.removeEventListener('visibilitychange', resume);
+        document.removeEventListener('keydown', keydown);
+        stopExit?.();
+        for (const t of toasts.value) clearTimeout(t.timer);
         charts.disposeAll();
       });
 
@@ -1058,8 +941,8 @@
         prevPeriodTotal,
         periodChange,
         availablePeriods,
-        hasAvailablePeriods,
-        totalAllExpenses,
+        storageError, fileBusy, reportRows, expanded, details, detailRows, detailPage, PAGE_SIZE, drill, pieData,
+        query, dates, page, pageCount, filterTotal, clearFilters, turnPage,
         // 方法
         formatAmount,
         formatDate,
@@ -1085,7 +968,6 @@
         deleteSubcategory,
         confirmAddSubcategory,
         manualExport,
-        connectCsv,
         disconnectCsv,
         configureCsv,
         syncNow,

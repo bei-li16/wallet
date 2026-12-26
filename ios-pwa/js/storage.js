@@ -2,6 +2,14 @@
 (function (global) {
   "use strict";
   const C = global.WalletCore;
+  // An existing key with a corrupt value (including null or undefined) must
+  // never be treated as a new ledger. A cursor distinguishes it from no key.
+  const snapshot = (cursor) => cursor ? C.validateState(cursor.value) : C.initialState();
+  function notify(channel, message) {
+    // The transaction is already committed. Closing a tab while a save is
+    // pending must not strand the promise or prompt the user to save twice.
+    try { channel?.postMessage(message); } catch { /* other tabs refresh on resume */ }
+  }
   class WalletStore {
     constructor(name, profileId = "user1") {
       if (!/^[a-zA-Z0-9_-]{1,80}$/.test(profileId))
@@ -35,11 +43,11 @@
           profiles.add({ id: "user1", name: "user1", createdAt: 1 });
           profiles.add({ id: "user2", name: "user2", createdAt: 2 });
           for (const key of ["state", "recovery"]) {
-            const old = wallet.get(key);
+            const old = wallet.openCursor(key);
             old.onsuccess = () => {
-              if (old.result !== undefined) {
-                wallet.put(old.result, `user:user1:${key}`);
-                wallet.delete(key);
+              if (old.result) {
+                wallet.put(old.result.value, `user:user1:${key}`);
+                old.result.delete();
               }
             };
           }
@@ -94,7 +102,7 @@
           profiles.add(profile);
         };
         tx.oncomplete = () => {
-          this.channel?.postMessage({ type: "profiles" });
+          notify(this.channel, { type: "profiles" });
           resolve(profile);
         };
         tx.onabort = tx.onerror = () => reject(failure || new Error("创建用户失败，请重试"));
@@ -118,18 +126,23 @@
           profiles.put(updated);
         };
         tx.oncomplete = () => {
-          this.channel?.postMessage({ type: "profiles" });
+          notify(this.channel, { type: "profiles" });
           resolve(updated);
         };
         tx.onabort = tx.onerror = () => reject(failure || new Error("修改用户名失败，请重试"));
       });
     }
-    deleteProfile(id) {
+    deleteProfile(id, expectedRevision) {
       return new Promise((resolve, reject) => {
         const tx = this.db.transaction(["profiles", "wallet"], "readwrite"),
           profiles = tx.objectStore("profiles"), wallet = tx.objectStore("wallet"),
           request = profiles.getAll();
         let remaining, failure;
+        const remove = () => {
+          profiles.delete(id);
+          wallet.delete(`user:${id}:state`);
+          wallet.delete(`user:${id}:recovery`);
+        };
         request.onsuccess = () => {
           if (!request.result.some((p) => p.id === id))
             failure = new Error("用户不存在，请重新选择");
@@ -138,31 +151,46 @@
           if (failure) { tx.abort(); return; }
           remaining = request.result.filter((p) => p.id !== id)
             .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
-          profiles.delete(id);
-          wallet.delete(`user:${id}:state`);
-          wallet.delete(`user:${id}:recovery`);
+          if (expectedRevision === undefined) return remove();
+          const check = wallet.openCursor(`user:${id}:state`);
+          check.onsuccess = () => {
+            try {
+              if (snapshot(check.result).revision !== expectedRevision)
+                throw new Error("该用户的账本已发生变化，请重新确认后再删除");
+              remove();
+            } catch (e) {
+              failure = e;
+              tx.abort();
+            }
+          };
         };
         tx.oncomplete = () => {
-          this.channel?.postMessage({ type: "profiles" });
+          notify(this.channel, { type: "profiles" });
           resolve(remaining);
         };
         tx.onabort = tx.onerror = () => reject(failure || new Error("删除用户失败，请重试"));
       });
     }
-    load() {
+    load(knownRevision) {
       return new Promise((resolve, reject) => {
         if (!this.db)
           return reject(new Error("账本连接已关闭，请重新打开应用"));
         const tx = this.db.transaction(["wallet", "profiles"], "readonly"),
-          request = tx.objectStore("wallet").get(this.stateKey);
-        const profile = tx.objectStore("profiles").get(this.profileId);
+          profile = tx.objectStore("profiles").get(this.profileId),
+          request = tx.objectStore("wallet").openCursor(this.stateKey);
         let state, failure;
         profile.onsuccess = () => {
           if (!profile.result) { failure = new Error("用户不存在，请重新选择"); tx.abort(); }
         };
         request.onsuccess = () => {
           try {
-            state = request.result ? C.validateState(request.result) : C.initialState();
+            const cursor = request.result, raw = cursor?.value;
+            // Every writer increments revision in the same transaction. Check
+            // the snapshot itself so old clients need no extra metadata key.
+            if (Number.isSafeInteger(knownRevision) && knownRevision >= 0 &&
+                raw?.version === 1 && raw.revision === knownRevision && Array.isArray(raw.expenses))
+              state = null;
+            else state = cursor ? C.validateState(raw) : C.initialState();
           } catch (e) {
             failure = new Error("本地数据无法读取，原始数据已保留。" + e.message);
             tx.abort();
@@ -179,21 +207,25 @@
         let result, next, failure;
         const tx = this.db.transaction(["wallet", "profiles"], "readwrite"),
           store = tx.objectStore("wallet"),
-          request = store.get(this.stateKey);
-        const profile = tx.objectStore("profiles").get(this.profileId);
+          profile = tx.objectStore("profiles").get(this.profileId),
+          request = store.openCursor(this.stateKey);
         profile.onsuccess = () => {
           if (!profile.result) { failure = new Error("用户不存在"); tx.abort(); }
         };
         request.onsuccess = () => {
           try {
-            const current = request.result
-              ? C.validateState(request.result)
-              : C.initialState();
-            if (saveRecovery) store.put(current, this.recoveryKey);
-            next = C.clone(current);
-            result = change(next);
-            next = C.validateState(next);
-            next.revision = current.revision + 1;
+            // Validation already built a detached draft. IndexedDB clones the
+            // recovery value synchronously on put, before any in-place edits.
+            const draft = snapshot(request.result), revision = draft.revision + 1;
+            if (!Number.isSafeInteger(revision)) throw new Error("账本版本号超出范围");
+            if (saveRecovery) store.put(draft, this.recoveryKey);
+            result = change(draft);
+            if (typeof result?.then === "function") {
+              Promise.resolve(result).catch(() => {});
+              throw new Error("账本修改必须在事务内同步完成");
+            }
+            next = C.validateState(draft);
+            next.revision = revision;
             store.put(next, this.stateKey);
           } catch (e) {
             failure = e;
@@ -201,10 +233,12 @@
           }
         };
         tx.oncomplete = () => {
-          if (this.channel) this.channel.postMessage({ profileId: this.profileId, revision: next.revision });
+          notify(this.channel, { profileId: this.profileId, revision: next.revision });
           resolve({ state: next, result });
         };
-        tx.onabort = tx.onerror = () =>
+        // Request errors bubble before tx.error is set. Wait for the terminal
+        // abort event to preserve quota errors and avoid premature failure.
+        tx.onabort = () =>
           reject(
             failure ||
               new Error(
@@ -220,10 +254,10 @@
         const request = this.db
           .transaction("wallet", "readonly")
           .objectStore("wallet")
-          .get(this.recoveryKey);
+          .openCursor(this.recoveryKey);
         request.onsuccess = () => {
           try {
-            resolve(request.result ? C.validateState(request.result) : null);
+            resolve(request.result ? C.validateState(request.result.value) : null);
           } catch (e) {
             reject(e);
           }

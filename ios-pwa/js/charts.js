@@ -30,7 +30,9 @@
     emits: ["select"],
     template: `
       <div class="wallet-chart">
-        <div class="chart" ref="canvas" role="img" :aria-label="label"></div>
+        <div class="chart" ref="canvas" role="img" :aria-label="label"
+          :tabindex="kind === 'pie' ? undefined : 0"
+          @keydown.left.prevent="move(-1)" @keydown.right.prevent="move(1)"></div>
         <div v-if="detail" class="chart-detail-dock" :style="dockStyle">
           <section class="chart-detail" ref="panel" aria-label="选中时间的支出明细" aria-live="polite" :style="panelStyle">
             <header class="chart-detail-header"><strong>{{ detail.title }}</strong><b>¥{{ money(detail.total) }}</b></header>
@@ -55,7 +57,9 @@
       const zoomed = Vue.ref(false), selected = Vue.ref(-1), detail = Vue.ref(null);
       const firstVisible = Vue.ref(0), lastVisible = Vue.ref(0);
       const dockStyle = Vue.ref({}), panelStyle = Vue.ref({});
-      let chart, observer, zoomWindow;
+      let chart, observer, zoomWindow, lastLayout;
+      // Imported names can also be property names on Object.prototype.
+      const part = (row, name) => Number.isSafeInteger(row.parts?.[name]) ? row.parts[name] : 0;
       const media = matchMedia("(prefers-color-scheme: dark)");
       // Read the stylesheet's chart tokens so charts follow the light/dark theme.
       function palette() {
@@ -89,7 +93,7 @@
         if (props.kind === "line") return [{ data: rows.map((r) => r.start > today && !r.value ? null : r.value / 100),
           showSymbol: rows.length === 1 || firstVisible.value === lastVisible.value }];
         return (props.groups || []).map((g) => ({ data: rows.map((r, index) => ({
-          value: (r.parts[g.name] || 0) / 100, itemStyle: selectionStyle(index),
+          value: part(r, g.name) / 100, itemStyle: selectionStyle(index),
         })) }));
       }
       function paintSelection() {
@@ -111,17 +115,23 @@
                 style: { fill: colors.surface, stroke: colors.accent, lineWidth: 3 } });
             }
             graphics.push({ type: "circle", silent: true, z: 10, shape: { cx: x, cy: baseline + 5, r: 3 }, style: { fill: colors.accent } });
+            // Keep the selected label on its own line and inside the chart at both edges.
+            const labelX = Math.max(34, Math.min(x, canvas.value.clientWidth - 34));
             graphics.push({ type: "text", silent: true, z: 10,
-              style: { text: row.label, x, y: baseline + 10, align: "center", verticalAlign: "top",
+              style: { text: row.label, x: labelX, y: baseline + 24, align: "center", verticalAlign: "top",
                 font: "600 11px -apple-system, BlinkMacSystemFont, sans-serif", fill: "#fff",
-                backgroundColor: colors.accent, padding: [3, 6], borderRadius: 8 } });
+                backgroundColor: colors.accent, padding: [2, 5], borderRadius: 8 } });
             graphics.push({ type: "line", silent: true, z: 0,
-              shape: { x1: x, x2: x, y1: baseline + 30, y2: canvas.value.clientHeight || 250 },
+              shape: { x1: x, x2: x, y1: baseline + 40, y2: canvas.value.clientHeight || 250 },
               style: { stroke: colors.accent, lineWidth: 1, opacity: 0.35 } });
           }
         }
         chart.setOption({ series: seriesData(), graphic: graphics }, { replaceMerge: ["graphic"], silent: true });
         Vue.nextTick(layoutDetail);
+      }
+      function move(direction) {
+        if (props.kind !== "pie") choose(selected.value < 0
+          ? (direction > 0 ? firstVisible.value : lastVisible.value) : selected.value + direction);
       }
       function choose(index) {
         const row = (props.rows || [])[index];
@@ -129,14 +139,27 @@
         selected.value = index;
         detail.value = { title: periodTitle(row), total: row.value,
           items: row.parts ? (props.groups || []).map((g) => ({
-            name: g.name, value: row.parts[g.name] || 0, color: safeColor(g.color),
+            name: g.name, value: part(row, g.name), color: safeColor(g.color),
           })) : [] };
         paintSelection();
-        Vue.nextTick(() => { if (detailRows.value) detailRows.value.scrollTop = 0; });
+        Vue.nextTick(() => {
+          if (detailRows.value) detailRows.value.scrollTop = 0;
+          const rect = panel.value?.getBoundingClientRect?.();
+          if (!rect) return;
+          const bottom = document.querySelector(".tabbar")?.getBoundingClientRect().top || window.innerHeight;
+          // Reveal the detail footer without moving the selected point off a short landscape screen.
+          const shift = Math.min(rect.bottom - bottom + 8, canvas.value.getBoundingClientRect().top - 8);
+          if (shift > 0) window.scrollBy({ top: shift, behavior: "instant" });
+        });
       }
       function clearSelection() { selected.value = -1; detail.value = null; }
       function render() {
-        if (!props.visible || !canvas.value || canvas.value.clientWidth === 0) return;
+        if (!props.visible || !canvas.value || !canvas.value.clientWidth) return;
+        const width = canvas.value.clientWidth, height = canvas.value.clientHeight;
+        const layout = { width, height, dark: media.matches, rows: props.rows, groups: props.groups, kind: props.kind };
+        if (lastLayout && Object.keys(layout).every((key) => lastLayout[key] === layout[key])) return;
+        if (chart && (lastLayout.width !== width || lastLayout.height !== height)) chart.resize();
+        lastLayout = layout;
         if (!chart) {
           chart = echarts.init(canvas.value, null, { renderer: "svg" });
           chart.on("click", (p) => { if (props.kind === "pie") emit("select", p.name); });
@@ -156,7 +179,7 @@
           });
         }
         colors = palette();
-        const base = { animationDuration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 350,
+        const base = { animation: !matchMedia("(prefers-reduced-motion: reduce)").matches, animationDuration: 350,
           textStyle: { fontFamily: "-apple-system, BlinkMacSystemFont, \"PingFang SC\", sans-serif" } };
         let option;
         if (props.kind === "pie") {
@@ -187,7 +210,7 @@
             : (props.groups || []).map((g, i) => ({ name: g.name, type: "bar", stack: "total", barMaxWidth: 20,
               emphasis: { disabled: true }, itemStyle: { color: safeColor(g.color), borderRadius: [3, 3, 0, 0] }, data: data[i].data }));
           option = { ...base, tooltip: { show: false }, axisPointer: { show: false },
-            grid: { left: 2, right: line ? 18 : 10, top: 20, bottom: zoomed.value ? 56 : 22, containLabel: true },
+            grid: { left: 2, right: line ? 18 : 10, top: 20, bottom: zoomed.value ? 64 : 28, containLabel: true },
             xAxis: { type: "category", data: rows.map((r) => r.label), boundaryGap: !line,
               axisLine: { show: false }, axisTick: { show: false }, axisLabel: { color: colors.axis, fontSize: 11, margin: 10, hideOverlap: true } },
             yAxis: { type: "value", splitNumber: 3,
@@ -199,9 +222,8 @@
               backgroundColor: withAlpha(colors.axis, 0.12), fillerColor: withAlpha(colors.accent, 0.16),
               handleStyle: { color: colors.surface, borderColor: colors.accent }, moveHandleStyle: { color: withAlpha(colors.accent, 0.4) } }] : [], series };
         }
-        chart.setOption(option, true);
-        chart.resize();
-        paintSelection();
+        chart.setOption(props.kind === "pie" ? option : { ...option, graphic: [] }, true);
+        if (selected.value >= 0) paintSelection();
       }
       Vue.onMounted(() => {
         observer = new ResizeObserver(render); observer.observe(canvas.value);
@@ -209,10 +231,10 @@
       });
       Vue.watch(() => [props.kind, props.rows, props.groups], () => {
         clearSelection(); zoomWindow = undefined; Vue.nextTick(render);
-      }, { deep: true });
+      });
       Vue.watch(() => props.visible, () => Vue.nextTick(render));
       Vue.onUnmounted(() => { observer?.disconnect(); chart?.dispose(); media.removeEventListener("change", render); });
-      return { canvas, panel, detailRows, zoomed, selected, detail, dockStyle, panelStyle, firstVisible, lastVisible, choose, money: C.money };
+      return { canvas, panel, detailRows, zoomed, selected, detail, dockStyle, panelStyle, firstVisible, lastVisible, choose, move, money: C.money };
     },
   };
 })();

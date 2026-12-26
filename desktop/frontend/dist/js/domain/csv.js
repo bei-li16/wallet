@@ -14,115 +14,91 @@
   const NUMERIC_INDEXES = new Set([1, 6, 7]); // amount, createdAt, updatedAt
   const BOM = '\uFEFF';
 
-  /**
-   * 记录数组 → CSV 文本（带 BOM）
-   */
   function buildCSVContent(expenses) {
-    const rows = expenses.map((e) => [
-      e.id,
-      e.amount,
-      e.category,
-      e.subcategory,
-      e.date,
-      e.note || '',
-      e.createdAt,
-      e.updatedAt
-    ]);
-    return (
-      BOM +
-      [HEADERS, ...rows]
-        .map((row) =>
-          row
-            .map((cell, i) =>
-              NUMERIC_INDEXES.has(i)
-                ? cell
-                : `"${String(cell == null ? '' : cell).replace(/"/g, '""')}"`
-            )
-            .join(',')
-        )
-        .join('\r\n')
-    );
+    function quote(value) {
+      return '"' + String(value ?? '').replace(/"/g, '""') + '"';
+    }
+    const lines = [HEADERS.map((k, i) => NUMERIC_INDEXES.has(i) ? k : quote(k)).join(',')];
+    for (const e of expenses) {
+      lines.push([quote(e.id), e.amount, quote(e.category), quote(e.subcategory), quote(e.date),
+        quote(e.note), e.createdAt, e.updatedAt].join(','));
+    }
+    return BOM + lines.join('\r\n');
   }
 
-  /**
-   * CSV 行状态机解析器：正确处理引号内逗号与转义引号
-   */
-  function parseCSVLine(line) {
-    const fields = [];
-    let current = '';
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (inQuotes) {
-        if (ch === '"') {
-          if (i + 1 < line.length && line[i + 1] === '"') {
-            current += '"';
-            i++;
-          } else {
-            inQuotes = false;
+  // 按逻辑行分隔，保留引号内部的原始换行。坏行不尝试修补。
+  function* csvRows(text) {
+    let fields = [], cell = '', quoted = false, closed = false, invalid = false;
+    for (let i = 0; i <= text.length; i++) {
+      const ch = text[i];
+      if (quoted && ch !== undefined) {
+        if (ch !== '"') cell += ch;
+        else if (text[i + 1] === '"') { cell += '"'; i++; }
+        else { quoted = false; closed = true; }
+      } else if (ch === ',' || ch === '\r' || ch === '\n' || ch === undefined) {
+        fields.push(cell);
+        cell = '';
+        if (ch !== ',') {
+          if (fields.length > 1 || fields[0].trim() || quoted || closed || invalid) {
+            yield invalid || quoted ? [] : fields;
           }
-        } else {
-          current += ch;
+          if (ch === '\r' && text[i + 1] === '\n') i++;
+          fields = [];
+          invalid = false;
         }
-      } else {
-        if (ch === '"') {
-          inQuotes = true;
-        } else if (ch === ',') {
-          fields.push(current);
-          current = '';
-        } else {
-          current += ch;
-        }
-      }
+        closed = false;
+      } else if (ch === '"' && !cell && !closed) quoted = true;
+      else if (ch === '"' || closed) invalid = true;
+      else cell += ch;
     }
-    fields.push(current);
-    return fields;
   }
 
-  /**
-   * 解析 CSV 文本并与已有 id 集合去重合并（不做副作用，返回新记录）
-   *
-   * @param {string} text CSV 文本（可带 BOM）
-   * @param {Set<string>} existingIds 已存在的 id 集合
-   * @returns {{ records: Array, stats: { total, duplicateCount, invalidCount, successCount } }}
-   */
-  function parseCSV(text, existingIds) {
-    const clean = String(text == null ? '' : text).replace(/^\uFEFF/, '');
-    const lines = clean.split(/\r?\n/).filter((line) => line.trim());
+  function parseCSVLine(line) {
+    return csvRows(line).next().value || [''];
+  }
+
+  function validDate(date) {
+    if (typeof date !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
+    const d = new Date(date + 'T00:00:00Z');
+    return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === date;
+  }
+
+  function validAmount(value) {
+    const text = String(value).trim();
+    const n = Number(text);
+    return /^(?:\d+\.?\d{0,2}|\.\d{1,2})$/.test(text) && n > 0 &&
+      Number.isSafeInteger(Math.round(n * 100)) && Math.round(n * 100) / 100 === n &&
+      (n < 1e12 || n.toFixed(2) === Number(text.split('.')[0] || 0) + '.' + (text.split('.')[1] || '').padEnd(2, '0'));
+  }
+
+  function parseCSV(text, existingIds = new Set()) {
     const stats = { total: 0, duplicateCount: 0, invalidCount: 0, successCount: 0 };
-    if (lines.length < 2) {
-      return { records: [], stats };
-    }
-
-    const dataLines = lines.slice(1);
-    stats.total = dataLines.length;
+    const records = [], seen = new Set(existingIds);
     const now = Date.now();
-    const records = [];
-
-    for (const line of dataLines) {
-      const fields = parseCSVLine(line);
-      if (fields.length < 6) {
-        stats.invalidCount++;
-        continue;
-      }
+    const rows = csvRows(String(text ?? '').replace(/^\uFEFF/, ''));
+    const header = rows.next().value;
+    if (!header || header.length < 6 || header.length > HEADERS.length ||
+        !header.every((name, i) => name.trim() === HEADERS[i])) {
+      return { records, stats, invalidHeader: true };
+    }
+    for (const fields of rows) {
+      stats.total++;
       const [id, amount, category, subcategory, date, note, createdAt, updatedAt] = fields;
-      if (!amount || !category || !date || !dayjs(date).isValid()) {
+      if (fields.length < 6 || fields.length > 8 || !category.trim() ||
+          !validAmount(amount) || !validDate(date) ||
+          [createdAt, updatedAt].some(v => v && (!/^\d+$/.test(v) || !Number.isSafeInteger(+v)))) {
         stats.invalidCount++;
         continue;
       }
-      if (id && existingIds.has(id)) {
+      if (id && seen.has(id)) {
         stats.duplicateCount++;
         continue;
       }
+      const key = id || generateId();
+      seen.add(key);
       records.push({
-        id: id || generateId(),
-        amount: parseFloat(amount) || 0,
-        category,
-        subcategory: subcategory || '',
-        date,
-        note: note || '',
-        createdAt: parseInt(createdAt) || now,
-        updatedAt: parseInt(updatedAt) || now
+        id: key, amount: Number(amount), category, subcategory, date, note,
+        createdAt: createdAt ? Number(createdAt) : now, updatedAt: updatedAt ? Number(updatedAt) : now
       });
     }
     stats.successCount = records.length;
@@ -133,5 +109,5 @@
     return Date.now().toString(36) + Math.random().toString(36).substring(2);
   }
 
-  global.WalletCSV = { HEADERS, buildCSVContent, parseCSVLine, parseCSV };
+  global.WalletCSV = { HEADERS, buildCSVContent, parseCSVLine, parseCSV, validDate, validAmount };
 })(window);

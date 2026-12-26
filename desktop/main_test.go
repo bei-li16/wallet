@@ -72,12 +72,44 @@ func TestExitGate(t *testing.T) {
 	if !app.shouldAskExit() {
 		t.Fatal("有未同步修改应弹窗询问")
 	}
-	app.allowExit = true
+	app.allowExit.Store(true)
 	if app.shouldAskExit() {
 		t.Fatal("已放行后不应再次询问")
 	}
 	app.SetUnsynced(false)
 	if app.shouldAskExit() {
 		t.Fatal("放行后无论脏净都不应询问")
+	}
+}
+
+func TestCsvExternalChangeAndSafeReplace(t *testing.T) {
+	app := NewApp()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "qa.csv")
+	v, err := app.WriteCsvIfUnchanged(p, "first", "missing")
+	if err != nil || v == "" {
+		t.Fatal(v, err)
+	}
+	if _, err := app.WriteCsvIfUnchanged(p, "second", v); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.WriteCsvIfUnchanged(p, "stale", v); err == nil {
+		t.Fatal("旧版本不应覆盖较新文件")
+	}
+	if got, err := app.ReadTextFile(p); err != nil || got != "second" {
+		t.Fatal(got, err)
+	}
+	if err := app.WriteTextFile(dir, "blocked"); err == nil {
+		t.Fatal("不允许覆盖目录")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 {
+		t.Fatal("存在残留临时文件", err)
+	}
+	if err := os.WriteFile(p, []byte{0xff, 0xfe, 0}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.ReadTextFile(p); err == nil {
+		t.Fatal("拒绝有损解码")
 	}
 }
