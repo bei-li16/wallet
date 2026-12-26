@@ -6,16 +6,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($HttpPort -eq $HttpsPort) { throw 'HTTP bootstrap and HTTPS must use different ports.' }
-if (-not $Address) {
-    $walletNetwork = Get-NetIPConfiguration | Where-Object {
-        $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' -and $_.NetAdapter.HardwareInterface
-    } | Select-Object -First 1
-    if (-not $walletNetwork) { throw 'No connected physical IPv4 network was found. Specify -Address.' }
-    $Address = [string]$walletNetwork.IPv4Address.IPAddress
+# The launcher passes an empty address by default. Keep the installed PWA's origin stable.
+if (-not $Address) { $Address = '192.168.1.3' }
+if ($Address -eq '192.168.1.3' -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'release/windows-network.json'))) {
+    & (Join-Path $PSScriptRoot 'ensure-windows-address.ps1')
 }
 if ([System.Net.IPAddress]::Parse($Address).AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
-    -not (Get-NetIPAddress -AddressFamily IPv4 -IPAddress $Address -ErrorAction SilentlyContinue)) {
-    throw 'Address must be an IPv4 address assigned to this computer.'
+    -not (Get-NetIPAddress -AddressFamily IPv4 -IPAddress $Address -AddressState Preferred -ErrorAction SilentlyContinue)) {
+    throw "Wallet IPv4 address $Address is not ready. Check the network adapter or specify another local IPv4 address with -Address."
 }
 $walletPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $walletEntry = Join-Path $PSScriptRoot 'windows-https.py'

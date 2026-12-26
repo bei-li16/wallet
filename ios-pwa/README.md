@@ -68,11 +68,22 @@ ios-pwa/
 
 ### Windows 局域网部署
 
-在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File ios-pwa/start-windows.ps1`。默认启动 HTTPS 服务（18770）和 HTTP 证书设置入口（18769）。脚本选择已连接的物理网卡，校验并解压当前发布包，只将发布资源作为网站目录，在后台启动 Python 服务并输出手机可打开的地址。可显式指定 `-Address 192.168.1.3 -Port 18769`；地址必须属于当前电脑。已有匹配服务会复用，其他占用端口的进程不会被终止。
+在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File ios-pwa/start-windows.ps1`。此入口和直接运行 `start-windows-https.ps1` 都默认使用 `192.168.1.3`，HTTPS 端口为 18770，HTTP 证书设置端口为 18769。若该地址无法就绪，脚本会提示并停止，不会自动改用其他 IP。显式传入其他本机地址时，脚本跳过辅助地址切换。
+
+脚本校验并解压当前发布包，只将发布资源作为网站目录，在后台启动 Python 服务并输出手机可打开的地址。已有匹配服务会复用，其他占用端口的进程不会被终止。
 
 手机连接同一局域网后用 Safari 打开输出的证书设置地址，按页面步骤下载、安装并信任 Wallet 证书，再打开 HTTPS 地址。首次启动时若 Windows 防火墙询问 Python 网络访问，请仅允许需要使用的网络。如只需旧的 HTTP 服务，可使用 `-HttpOnly`（须先停止现有服务）；HTTP 不启用 PWA 离线缓存。
 
-停止服务：`powershell -ExecutionPolicy Bypass -File ios-pwa/stop-windows.ps1`。进程信息及日志位于忽略目录 `release/`；服务不会设置开机自启，电脑重启后需再次执行启动脚本。路由器分配的 IP 变化后也需重新启动并使用新地址；若已记账，变更地址前分别导出各用户 JSON 备份。
+运行 `powershell -ExecutionPolicy Bypass -File ios-pwa/stop-windows.ps1` 停止服务。进程信息及日志位于忽略目录 `release/`。服务不会开机自启，电脑重启后需再次执行启动脚本。只要辅助地址 `192.168.1.3` 可用，主 IP 变化无需更换手机上的 Wallet 地址。确需更换地址时，先分别导出各用户的完整 JSON 备份。
+
+### 有线和 Wi-Fi 共用更新地址
+
+此功能仅在存在本地文件 `ios-pwa/release/windows-network.json` 时启用。文件中的 `ethernet` 和 `wifi` 是两块物理网卡的 InterfaceGuid，`gatewayMac` 是家庭网关的 MAC 地址。配置仅用于本机，不要提交或随发布包分发。清理旧包时保留此文件。
+
+- 以太网保留持久辅助地址 `192.168.1.3/24`，设置为 SkipAsSource。启动 HTTPS 时，脚本核对网卡、DHCP 主地址、默认网关 `192.168.1.1` 及其 MAC。两块网卡都连通时沿用已有的可用地址，均未持有时优先有线。
+- 只有 Wi-Fi 连通时，脚本将当前会话的辅助地址切到 Wi-Fi。需要切换时 Windows 会请求管理员确认。脚本不修改网关或 DNS，也不把 Wi-Fi 辅助地址写入持久配置。重启后再运行同一个启动命令即可。
+- 网卡切换在启动时检查。若服务运行中更换连接，先停止服务再启动。停止服务不会清除辅助地址。仅检查当前选择可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File ios-pwa/ensure-windows-address.ps1 -CheckOnly`，不加该开关则只准备地址，均不会启动网站。
+- 在路由器中将 `192.168.1.3` 排除出 DHCP 动态地址池，避免其他设备占用。若更换网卡或路由器，核对并更新本地配置。
 
 ### 本机 HTTPS 与 iPhone 离线设置
 
